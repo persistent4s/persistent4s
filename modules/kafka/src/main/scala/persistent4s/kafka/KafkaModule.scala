@@ -22,7 +22,6 @@ import java.util.UUID
 import scala.util.Try
 import scala.concurrent.duration.*
 
-import cats.Parallel
 import cats.effect.{Async, Resource}
 import cats.syntax.all.*
 import fs2.{Chunk, Stream}
@@ -62,7 +61,7 @@ object KafkaModule:
     * `config.recordKey`. The producer runs with `enable.idempotence=true`, so retries never duplicate or reorder
     * records. Batch publishes are pipelined but keep input order.
     */
-  def publisher[F[_]: Async: Parallel, A <: Event](
+  def publisher[F[_]: Async, A <: Event](
     config: KafkaProducerConfig[A],
     codec: EventCodec[A],
   ): Resource[F, EventPublisher[F, A]] =
@@ -205,7 +204,7 @@ object KafkaModule:
   /** Build a [[KafkaRelay]] draining `outbox` into `topic`. Does not start it — call `.run` (typically in a background
     * fiber). Run at most one relay per outbox/topic; see [[KafkaRelay]] for the rationale.
     */
-  def relay[F[_]: Async: Parallel, A <: Event](
+  def relay[F[_]: Async, A <: Event](
     outbox: Outbox[F, A],
     config: KafkaProducerConfig[A],
     codec: EventCodec[A],
@@ -219,7 +218,7 @@ object KafkaModule:
   /** Build a Kafka [[MessagePublisher]]. Each Message is published to its own topic/key with its header; the producer
     * runs with `enable.idemporence=true`.
     */
-  def messagePublisher[F[_]: Async: Parallel](
+  def messagePublisher[F[_]: Async](
     config: KafkaMessageProducerConfig,
   ): Resource[F, MessagePublisher[F]] =
     // Keys are Option[String], not String: fs2-kafka's String serializer calls getBytes on its input, so a keyless
@@ -284,7 +283,7 @@ object KafkaModule:
     )
 
   /** Build a [[KafkaMessageRelay]] draining `outbox` to Kafka. Does not start it — call `.run`. */
-  def messageRelay[F[_]: Async: Parallel](
+  def messageRelay[F[_]: Async](
     outbox: MessageOutbox[F],
     config: KafkaMessageProducerConfig,
     batchSize: Int = 128,
