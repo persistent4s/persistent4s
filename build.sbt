@@ -54,7 +54,7 @@ Global / semanticdbEnabled    := true // for metals
 // Versions
 val CatsEffectV = "3.7.1"
 
-val Fs2V = "3.14.0"
+val Fs2V = "3.16.0"
 
 val SkunkV = "2.0.0-RC3"
 
@@ -66,19 +66,19 @@ val Otel4sV = "1.1.0"
 
 val OtelInstrumentationV = "2.31.1-alpha"
 
-val LogbackV = "1.6.6"
+val LogbackV = "1.6.8"
 
 val TestcontainersV = "1.21.4"
 
 val Fs2KafkaV = "4.1.3"
 
-val WeaverV = "0.13.0"
+val WeaverV = "0.13.1"
 
-val Http4sV = "0.23.38"
+val Http4sV = "0.23.39"
 
 val Smithy4sV = smithy4s.codegen.BuildInfo.version
 
-val PureconfigV = "0.17.11"
+val PureconfigV = "0.17.12"
 
 lazy val root = (project in file("."))
   .enablePlugins(NoPublishPlugin)
