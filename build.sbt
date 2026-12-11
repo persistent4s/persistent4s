@@ -64,7 +64,7 @@ val Log4CatsV = "2.8.0"
 
 val Otel4sV = "1.2.0"
 
-val OtelInstrumentationV = "2.31.1-alpha"
+val OtelInstrumentationV = "2.34.0-alpha"
 
 val LogbackV = "1.6.6"
 
