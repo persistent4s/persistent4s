@@ -72,7 +72,7 @@ val TestcontainersV = "1.21.4"
 
 val Fs2KafkaV = "4.3.0"
 
-val WeaverV = "0.13.1"
+val WeaverV = "0.13.2"
 
 val Http4sV = "0.23.39"
 
