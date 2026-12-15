@@ -573,6 +573,22 @@ object PostgresEventStoreSuite extends IOSuite:
     )
   }
 
+  test("duplicate IDs preserve the original envelope and never add tags to history") { components =>
+    val store = components.eventStore
+    for
+      id      <- IO.randomUUID
+      original = Tag("original", id)
+      extra    = Tag("extra", id)
+      first    =
+        PendingEvent(TestEvent("first"), Set(original), EventTypeName.of[TestEvent], true, Some(id), Map("h" -> "v"))
+      duplicate   = first.copy(payload = TestEvent("other"), tags = Set(extra), headers = Map.empty)
+      batch      <- store.appendUnchecked(List(first, duplicate))
+      retry      <- store.appendUnchecked(List(duplicate))
+      stored     <- store.readFrom(0L, EventFilter(tags = Set(original))).compile.toList
+      unexpected <- store.readFrom(0L, EventFilter(tags = Set(extra))).compile.toList
+    yield expect.all(stored.size == 1, batch == stored ++ stored, retry == stored, unexpected.isEmpty)
+  }
+
   test("appendUnchecked stores event with correct payload, tags, event type, and isExternal") { components =>
     val store = components.eventStore
     for

@@ -143,7 +143,7 @@ final class PostgresEventStore[F[_]: Async: Logger: SecureRandom, A <: Event] pr
     if flatEvents.isEmpty && messages.isEmpty then Async[F].pure(List.empty)
     else
       sessions.use { session =>
-        session.transaction.use { _ =>
+        session.transaction(TransactionIsolationLevel.ReadCommitted, TransactionAccessMode.ReadWrite).use { _ =>
           for
             _ <- occ match
                    case Some((filter, expectedIndex)) if flatEvents.nonEmpty =>
@@ -360,35 +360,41 @@ final class PostgresEventStore[F[_]: Async: Logger: SecureRandom, A <: Event] pr
                id *: enc.eventType.value *: enc.version *: tagsToJson(pending.tags) *: enc.payload *:
                  pending.isExternal *: headersToJson(pending.headers) *: EmptyTuple
              }
-      idToRow <- chunked(rows, paramsPerRow = 7)
-                   .flatTraverse(chunk => session.execute(insertEventsQuery(chunk.size))(chunk))
-                   .map(_.map { case id *: seq *: recordedAt *: inserted *: commitGroup *: EmptyTuple =>
-                     id -> (seq, recordedAt, inserted, commitGroup)
-                   }.toMap)
-      tagPairs = uniqueByEventId.flatMap { case (id, pending, _) =>
-                   pending.tags.toList.map(tag => tag.value *: idToRow(id)._1 *: EmptyTuple)
+      inserted <- chunked(rows, paramsPerRow = 7)
+                    .flatTraverse(chunk => session.execute(insertEventsQuery(chunk.size))(chunk))
+                    .map(_.map { case id *: seq *: recordedAt *: commitGroup *: EmptyTuple =>
+                      id -> (seq, recordedAt, commitGroup)
+                    }.toMap)
+      fresh = uniqueByEventId.flatMap { case (id, pending, enc) =>
+                inserted.get(id).map { case (position, recordedAt, commitGroup) =>
+                  EventEnvelope(
+                    EventMetadata(
+                      globalPosition = position, id = id, tags = pending.tags, eventType = enc.eventType,
+                      isExternal = pending.isExternal, timestamp = recordedAt.toInstant, headers = pending.headers,
+                      eventVersion = enc.version, commitGroup = commitGroup,
+                    ),
+                    pending.payload,
+                  )
+                }
+              }
+      tagPairs = fresh.flatMap { event =>
+                   event.metadata.tags.toList.map(tag => tag.value *: event.metadata.globalPosition *: EmptyTuple)
                  }
       _ <- chunked(tagPairs, paramsPerRow = 2)
              .traverse_(chunk => session.execute(insertEventTagsCommand(chunk.size))(chunk).void)
-      // Only genuinely-new, non-external events get relayed: a redelivered event_id resolves to the existing row
-      // (inserted = false) and must not be published a second time.
       _ <- enqueueOutbox(
              session,
-             uniqueByEventId.collect {
-               case (id, pending, _) if idToRow(id)._3 && !pending.isExternal => idToRow(id)._1
+             fresh.collect {
+               case event if !event.metadata.isExternal => event.metadata.globalPosition
              },
            )
-    yield resolved.map { case (id, pending, enc) =>
-      val (sequenceNumber, recordedAt, _, commitGroup) = idToRow(id)
-      EventEnvelope(
-        EventMetadata(
-          globalPosition = sequenceNumber, id = id, tags = pending.tags, eventType = enc.eventType,
-          isExternal = pending.isExternal, timestamp = recordedAt.toInstant, headers = pending.headers,
-          eventVersion = enc.version, commitGroup = commitGroup,
-        ),
-        pending.payload,
-      )
-    }
+      // A concurrent insert may only become visible after ON CONFLICT waits. Read duplicates in a new statement.
+      duplicates = uniqueByEventId.map(_._1).filterNot(inserted.contains)
+      existing  <- chunked(duplicates, paramsPerRow = 1)
+                    .flatTraverse(chunk => session.execute(eventsByIdQuery(chunk.size))(chunk))
+                    .flatMap(_.traverse(toEnvelope))
+      byId = (fresh ++ existing).map(event => event.metadata.id -> event).toMap
+    yield resolved.map { case (id, _, _) => byId(id) }
 
   private def enqueueOutbox(session: Session[F], globalPositions: List[Long]): F[Unit] =
     if !outboxEnabled || globalPositions.isEmpty then Async[F].unit
@@ -516,24 +522,27 @@ object PostgresEventStore:
         FROM (SELECT unnest($_text) AS tag ORDER BY 1) AS t
       """.query(text)
 
-    /** The no-op `DO UPDATE` makes a duplicate `event_id` still produce a `RETURNING` row, so the caller always gets
-      * the committed envelope. `xmax = 0` then distinguishes a freshly inserted row from one that already existed: on a
-      * real insert the row carries no updating transaction id, whereas the upsert path leaves `xmax` set. That flag is
-      * what keeps the outbox from re-publishing a redelivered event.
-      */
+    def eventsByIdQuery(n: Int): Query[List[UUID], EventRow] =
+      sql"""
+        SELECT sequence_number, event_id, event_type, event_version, tags, payload, is_external, headers, recorded_at,
+               commit_group
+        FROM #${schema.events}
+        WHERE event_id = ANY(ARRAY[${uuid.list(n)}])
+      """.query(eventDecoder)
+
     def insertEventsQuery(
       n: Int,
     ): Query[
       List[UUID *: String *: Int *: Json *: Json *: Boolean *: Json *: EmptyTuple],
-      UUID *: Long *: OffsetDateTime *: Boolean *: Long *: EmptyTuple,
+      UUID *: Long *: OffsetDateTime *: Long *: EmptyTuple,
     ] =
       val rows = (uuid *: text *: int4 *: jsonb *: jsonb *: bool *: jsonb).values.list(n)
       sql"""
         INSERT INTO #${schema.events} (event_id, event_type, event_version, tags, payload, is_external, headers)
         VALUES $rows
-        ON CONFLICT (event_id) DO UPDATE SET event_id = EXCLUDED.event_id
-        RETURNING event_id, sequence_number, recorded_at, (xmax = 0) AS inserted, commit_group
-      """.query(uuid *: int8 *: timestamptz *: bool *: int8)
+        ON CONFLICT (event_id) DO NOTHING
+        RETURNING event_id, sequence_number, recorded_at, commit_group
+      """.query(uuid *: int8 *: timestamptz *: int8)
 
     def insertEventTagsCommand(
       n: Int,
