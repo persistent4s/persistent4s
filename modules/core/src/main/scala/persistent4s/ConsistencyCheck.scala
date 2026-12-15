@@ -16,13 +16,14 @@
 
 package persistent4s
 
-/** Positions observed while replaying a command. Each selected tag has its own last matching position, including
-  * zero for a tag with no history. Use [[ConsistencyCheck.empty]] and [[observe]] on the same events as the reducer.
+/** Positions observed while replaying a command. Each selected tag has its own last matching position, including zero
+  * for a tag with no history. Use [[ConsistencyCheck.empty]] and [[observe]] on the same events as the reducer.
   */
 final case class ConsistencyCheck(
   revisions: Map[Tag, Long],
   eventTypes: Set[EventTypeName] = Set.empty,
 ):
+
   require(revisions.nonEmpty, "Optimistic concurrency requires at least one tag")
 
   def filter: EventFilter = EventFilter(eventTypes, revisions.keySet)
@@ -34,7 +35,7 @@ final case class ConsistencyCheck(
       val updated = metadata.tags.foldLeft(revisions) { (positions, tag) =>
         positions.get(tag) match
           case Some(previous) if metadata.globalPosition > previous => positions.updated(tag, metadata.globalPosition)
-          case _ => positions
+          case _                                                    => positions
       }
       copy(revisions = updated)
 

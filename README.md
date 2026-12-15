@@ -128,7 +128,8 @@ tags too, including broker imports. They skip revision validation.
   `check.observe(envelope.metadata)` for every matching event. Preserve tags that have no events.
   `currentRevision(filter)` returns a single position for read operations and cannot validate a multi-tag decision.
 - Stop all old writers, including importers, before switching versions. Every writer must use the same locking
-  protocol. Keep history immutable and use an increasing, noncycling event sequence with `CACHE 1`.
+  protocol. Keep history immutable. The PostgreSQL module checks at startup that the event column owns an
+  increasing, noncycling sequence with `CACHE 1`. It leaves the sequence configuration unchanged.
   Verify that `event_tags` contains exactly the tags in each event's metadata before upgrading an existing store.
 - Startup adds the nullable `scope_revisions JSONB` column to `command_snapshots`. If a separate role owns migrations,
   apply `ALTER TABLE persistent4s.command_snapshots ADD COLUMN IF NOT EXISTS scope_revisions JSONB` in the configured

@@ -66,6 +66,13 @@ object PostgresModuleError:
          |
          |Configuration error details: $details""".stripMargin
 
+  /** Preallocated sequence values can be used out of order, even by writers holding the same tag lock. */
+  final case class UnsafeEventSequence(schema: String) extends PostgresModuleError:
+
+    override def getMessage: String =
+      s"$schema.events.sequence_number requires an increasing, noncycling owned sequence with CACHE 1. " +
+        "Stop writers and check the sequence configuration before restarting."
+
   final case class ConnectionFailed(cause: Throwable) extends PostgresModuleError:
 
     override def getMessage: String =
@@ -385,7 +392,9 @@ object PostgresModule:
           if !eventsTableExists then Logger[F].info(s"Event store tables not found in ${schema.name}, creating them...")
           else
             Logger[F].info(s"Event store tables already exist in ${schema.name}, ensuring required objects are present")
-        _ <- createTables(session, schema, enableMessageOutbox, enableSaga)
+        _    <- createTables(session, schema, enableMessageOutbox, enableSaga)
+        safe <- session.unique(statements.eventSequenceSafe)(schema.events)
+        _    <- Async[F].raiseUnless(safe)(PostgresModuleError.UnsafeEventSequence(schema.name))
       yield ()
     }
 
@@ -461,6 +470,15 @@ object PostgresModule:
       sagaDdl
 
   final private[postgres] class Statements(schema: PostgresSchema):
+
+    val eventSequenceSafe: Query[String, Boolean] =
+      sql"""
+        SELECT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_sequence
+          WHERE seqrelid = pg_catalog.pg_get_serial_sequence($text, 'sequence_number')::regclass
+            AND seqcache = 1 AND seqincrement > 0 AND NOT seqcycle
+        )
+      """.query(bool)
 
     val schemaExistsQuery: Query[String, Boolean] =
       sql"""

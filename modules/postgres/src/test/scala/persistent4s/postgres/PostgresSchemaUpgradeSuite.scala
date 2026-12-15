@@ -182,6 +182,17 @@ object PostgresSchemaUpgradeSuite extends IOSuite:
         yield ()
       }
 
+  test("module startup refuses cached event positions without altering the sequence") { upgraded =>
+    val sessions = upgraded.components.module.sessions
+    def cache(size: Int) =
+      sessions.use(_.execute(sql"ALTER SEQUENCE events_sequence_number_seq CACHE #${size.toString}".command)).void
+    cache(10).bracket { _ =>
+      PostgresModule.makeWithConfig[IO](upgraded.config).use(_ => IO.unit).attempt.map { result =>
+        expect(result.left.exists(_.isInstanceOf[PostgresModuleError.UnsafeEventSequence]))
+      }
+    }(_ => cache(1))
+  }
+
   test("upgrading marks old snapshots as unvalidated and accepts per-tag revisions") { upgraded =>
     val store = upgraded.components.module.snapshotStore
     val id = persistent4s.SnapshotId("legacy")
