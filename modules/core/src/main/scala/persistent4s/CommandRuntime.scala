@@ -47,13 +47,15 @@ enum SnapshotFailureMode:
   case Strict
 
 /** The raw snapshot representation stored by a [[CommandSnapshotStore]]. Snapshots are caches: event history remains
-  * the source of truth and a missing snapshot always falls back to replay.
+  * the source of truth and a missing snapshot always falls back to replay. A missing scope revision map identifies
+  * legacy snapshots whose histories have never been validated per tag.
   */
 final case class StoredCommandSnapshot(
   globalPosition: Long,
   eventCount: Long,
   filterFingerprint: String,
   payload: String,
+  scopeRevisions: Option[Map[String, Long]] = None,
 )
 
 /** Storage for serialized command snapshots.

@@ -158,6 +158,18 @@ object PostgresSchemaUpgradeSuite extends IOSuite:
         for
           _ <- session.execute(legacyEventsTable)
           _ <- session.execute(legacyCheckpointsTable)
+          _ <- session.execute(sql"""
+            CREATE TABLE command_snapshots (
+              snapshot_id TEXT, snapshot_key TEXT, snapshot_version INTEGER,
+              global_position BIGINT NOT NULL, event_count BIGINT NOT NULL,
+              filter_fingerprint TEXT NOT NULL, payload TEXT NOT NULL,
+              updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+              PRIMARY KEY (snapshot_id, snapshot_key, snapshot_version)
+            )
+          """.command)
+          _ <- session.execute(sql"""
+            INSERT INTO command_snapshots VALUES ('legacy', 'key', 1, 3, 3, 'filter', 'state', now())
+          """.command)
           _ <- session.prepare(insertLegacyEvent).flatMap { insert =>
                  LegacyValues.traverse_ { value =>
                    val event = Recorded(value)
@@ -169,6 +181,18 @@ object PostgresSchemaUpgradeSuite extends IOSuite:
                }
         yield ()
       }
+
+  test("upgrading marks old snapshots as unvalidated and accepts per-tag revisions") { upgraded =>
+    val store = upgraded.components.module.snapshotStore
+    val id = persistent4s.SnapshotId("legacy")
+    val legacy = persistent4s.StoredCommandSnapshot(3L, 3L, "filter", "state")
+    val validated = legacy.copy(scopeRevisions = Some(Map("entity:a" -> 3L)))
+    for
+      before <- store.load(id, "key", 1)
+      _      <- store.save(id, "key", 1, validated)
+      after  <- store.load(id, "key", 1)
+    yield expect.all(before.contains(legacy), after.contains(validated))
+  }
 
   // ----- helpers -----
 

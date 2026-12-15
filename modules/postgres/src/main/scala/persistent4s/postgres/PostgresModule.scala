@@ -426,6 +426,7 @@ object PostgresModule:
     enableSaga: Boolean,
   ): F[Unit] =
     val statements = Statements(schema)
+    val snapshotStatements = PostgresCommandSnapshotStore.Statements(schema)
     val checkpointStatements = PostgresProjectionCheckpoint.Statements(schema)
     val messageOutboxStatements = PostgresMessageOutbox.Statements(schema)
     val sagaStatements = PostgresSagaRepository.Statements(schema)
@@ -455,7 +456,8 @@ object PostgresModule:
       session.execute(checkpointStatements.createTableCommand) *>
       session.execute(checkpointStatements.addCommitGroupCommand) *>
       session.execute(PostgresLeaderElection.Statements(schema).createTableCommand) *>
-      session.execute(PostgresCommandSnapshotStore.Statements(schema).createTableCommand) *>
+      session.execute(snapshotStatements.createTableCommand) *>
+      session.execute(snapshotStatements.addScopeRevisionsCommand) *>
       sagaDdl
 
   final private[postgres] class Statements(schema: PostgresSchema):

@@ -83,6 +83,7 @@ object PostgresCommandSnapshotStoreSuite extends IOSuite:
       snapshotId <- freshSnapshotId("round-trip")
       key        <- freshKey("entity")
       expected    = StoredCommandSnapshot(
+                   scopeRevisions = Some(Map("book:a" -> 42L, "member:b" -> 0L)),
                    globalPosition = 42L,
                    eventCount = 17L,
                    filterFingerprint = "book-added,book-borrowed",
