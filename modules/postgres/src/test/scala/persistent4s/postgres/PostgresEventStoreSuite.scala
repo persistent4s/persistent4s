@@ -32,21 +32,35 @@ import org.typelevel.otel4s.trace.{Tracer, TracerProvider}
 import org.typelevel.log4cats.Logger
 
 import org.testcontainers.containers.PostgreSQLContainer
+
 import persistent4s.circe.CirceEventCodec
-import persistent4s.{EventFilter, EventStoreNotification, IndexConflictException, Tag}
-import weaver.IOSuite
-import persistent4s.EventTypeName
-import persistent4s.Event
-import persistent4s.EventStore
-import persistent4s.PendingEvent
 import persistent4s.{
+  ConsistencyCheck,
   DefaultProjector,
+  Event,
   EventEnvelope,
+  EventFilter,
   EventNotification,
+  EventSourcedCommandHandler,
+  EventStore,
+  EventStoreNotification,
+  EventTypeName,
+  IndexConflictException,
+  PendingEvent,
   ProjectionRead,
   ReadCursor,
+  Scope,
+  SnapshotCodec,
+  SnapshotFailureMode,
+  SnapshotId,
   StatelessProjection,
+  Tag,
 }
+
+import skunk.Session
+import skunk.codec.all.*
+import skunk.implicits.*
+import weaver.IOSuite
 
 given Tracer[IO] = Tracer.Implicits.noop
 
@@ -103,8 +117,7 @@ object PostgresEventStoreSuite extends IOSuite:
   ): IO[Unit] =
     store
       .append(
-        EventFilter(Set.empty, tags),
-        expectedIndex,
+        ConsistencyCheck(tags.iterator.map(_ -> expectedIndex).toMap),
         List(PendingEvent(TestEvent(value), tags, EventTypeName.of[TestEvent], false, None, Map.empty)),
       )
       .void
@@ -153,7 +166,7 @@ object PostgresEventStoreSuite extends IOSuite:
       allowListen <- Deferred[IO, Unit]
       projected   <- Deferred[IO, TestEvent]
       delayed      = new EventStore[IO, TestEvent] with EventNotification[IO]:
-                  export components.eventStore.{append, appendUnchecked, currentRevision, cursorAt, readFrom}
+                  export components.eventStore.{append, appendUnchecked, currentRevision, isCurrent, cursorAt, readFrom}
 
                   def readForProjection(
                     after: ReadCursor,
@@ -212,8 +225,7 @@ object PostgresEventStoreSuite extends IOSuite:
       tag = Tag("student", id)
       _  <- store
              .append(
-               EventFilter(Set.empty, Set(tag)),
-               0L,
+               ConsistencyCheck(Map(tag -> 0L)),
                List(
                  PendingEvent(
                    TestEvent("hello"),
@@ -278,7 +290,7 @@ object PostgresEventStoreSuite extends IOSuite:
                     headers = Map.empty,
                   ),
                 )
-      returned <- store.append(readAll, 0L, pending)
+      returned <- store.append(ConsistencyCheck.empty(readAll), pending)
       readBack <- store.readFrom(0L, readAll).compile.toList
     yield expect.all(
       // returned envelopes come back in the order the events were supplied
@@ -324,7 +336,7 @@ object PostgresEventStoreSuite extends IOSuite:
                     headers = Map("h" -> "v"),
                   ),
                 )
-      returned <- store.append(readAll, 0L, pending)
+      returned <- store.append(ConsistencyCheck.empty(readAll), pending)
       readBack <- store.readFrom(0L, readAll).compile.toList
     yield expect.all(
       // one envelope per supplied event, but both describe the single row that was written
@@ -402,6 +414,111 @@ object PostgresEventStoreSuite extends IOSuite:
     )
   }
 
+  // Release the transaction only once PostgreSQL confirms that a second session is waiting on its lock.
+  private def awaitWriter(session: Session[IO]): IO[Unit] =
+    session
+      .unique(sql"""
+      SELECT EXISTS (
+        SELECT 1 FROM pg_locks
+        WHERE locktype = 'advisory' AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+      )
+    """.query(bool))
+      .flatMap {
+        case true  => IO.unit
+        case false => IO.sleep(10.millis) *> awaitWriter(session)
+      }
+
+  private def lock(session: Session[IO], tag: Tag): IO[Unit] =
+    session.unique(sql"SELECT pg_advisory_xact_lock(hashtextextended($text, 0))::text".query(text))(tag.value).void
+
+  test("a late loan below a visible registration forces replay and cannot poison a command snapshot") { components =>
+    val book = Scope[String]("book")
+    val member = Scope[String]("member")
+    val id = UUID.randomUUID().toString
+    val bookTag = book(id).toTag
+    val memberTag = member(id).toTag
+    val filter = EventFilter(tags = Set(bookTag, memberTag))
+    given SnapshotCodec[Boolean] with
+      def encode(state: Boolean): String = state.toString
+      def decode(payload: String): Either[Throwable, Boolean] = Either.catchNonFatal(payload.toBoolean)
+    val borrow = new EventSourcedCommandHandler[String, Boolean, TestEvent, String]:
+      protected val behavior = handler(false):
+        scope(book)(identity)
+        scope(member)(identity)
+        on[TestEvent].allEvents.evolve((loaned, event) => loaned || event.value == "loan")
+        reject { case (true, _) => "unavailable" }
+        snapshot(SnapshotId("borrow"), every = 1, failureMode = SnapshotFailureMode.Strict)
+        emit(_ => TestEvent("loan"))
+
+    val runtime = components.commandRuntime
+    val store = components.eventStore
+    val scenario = for
+      ready <- Deferred[IO, Unit]
+      writer = components.module.sessions.use { session =>
+                 session.transaction.use { _ =>
+                   for
+                     _        <- lock(session, bookTag)
+                     position <- session.unique(sql"""
+              INSERT INTO events(event_type, payload, tags, is_external)
+              VALUES ($text, '{"value":"loan"}'::jsonb, jsonb_build_array($text), false)
+              RETURNING sequence_number
+            """.query(int8))(EventTypeName.of[TestEvent].value *: bookTag.value *: EmptyTuple)
+                     _ <- session.execute(
+                            sql"INSERT INTO event_tags(tag, sequence_number) VALUES ($text, $int8)".command,
+                          )(bookTag.value *: position *: EmptyTuple)
+                     _ <- ready.complete(())
+                     _ <- awaitWriter(session)
+                   yield ()
+                 }
+               }
+      borrower = ready.get *> appendUncheckedOne(store, Set(memberTag), "registered") *> runtime.execute(borrow, id)
+      first   <- (writer, borrower).parTupled.map(_._2)
+      key      = EventSourcedCommandHandler.canonical(filter.tags.map(_.value))
+      cached  <- components.module.snapshotStore.load(SnapshotId("borrow"), key, 1)
+      second  <- runtime.execute(borrow, id)
+      history <- store.readFrom(0L, filter).compile.toList
+    yield expect.all(
+      first == Left("unavailable"),
+      second == first,
+      cached.exists(snapshot => snapshot.eventCount == 2L && snapshot.payload == "true"),
+      history.map(_.payload.value) == List("loan", "registered"),
+    )
+    scenario.timeout(10.seconds)
+  }
+
+  test("checked and unchecked appends lock emitted tags before assigning positions") { components =>
+    val store = components.eventStore
+    List(true, false).traverse { checked =>
+      val id = UUID.randomUUID().toString
+      val write = Tag("write", id)
+      val check = ConsistencyCheck(Map(Tag("read", id) -> 0L))
+      val pending = List(PendingEvent(TestEvent("write"), Set(write), EventTypeName.of[TestEvent], false))
+      val scenario = for
+        ready  <- Deferred[IO, Unit]
+        holding = components.module.sessions.use { session =>
+                    session.transaction.use { _ =>
+                      lock(session, write) *> ready.complete(()) *> awaitWriter(session) *>
+                        session.unique(sql"SELECT nextval('events_sequence_number_seq')".query(int8))
+                    }
+                  }
+        append  = ready.get *> (if checked then store.append(check, pending) else store.appendUnchecked(pending))
+        result <- (holding, append).parTupled
+      yield result._1 < result._2.head.metadata.globalPosition
+      scenario.timeout(10.seconds)
+    }.map(results => expect(results.forall(identity)))
+  }
+
+  test("a type-filtered check ignores unrelated types and still checks absent tags") { components =>
+    val store = components.eventStore
+    val tag = Tag("filtered", UUID.randomUUID())
+    val check = ConsistencyCheck(Map(tag -> 0L), Set(EventTypeName.fromString("Other")))
+    for
+      _       <- appendUncheckedOne(store, Set(tag), "ignored")
+      current <- store.isCurrent(check)
+      stale   <- store.isCurrent(check.copy(eventTypes = Set(EventTypeName.of[TestEvent])))
+    yield expect(current && !stale)
+  }
+
   test("concurrent appends with overlapping tag sets allow only one success") { components =>
     val store = components.eventStore
     for
@@ -469,30 +586,14 @@ object PostgresEventStoreSuite extends IOSuite:
       case other => failure(s"Expected IndexConflictException, got $other")
   }
 
-  test("append with empty tags uses all tags for conflict detection") { components =>
+  test("empty tags are valid for reads and unchecked writes but cannot define a consistency check") { components =>
     val store = components.eventStore
     for
-      firstTag  <- freshId("first").map(id => Tag("student", id))
-      secondTag <- freshId("second").map(id => Tag("student", id))
-      _         <- appendOne(store, 0L, Set(firstTag), "before")
-      result    <- store
-                  .append(
-                    EventFilter(Set.empty, Set.empty),
-                    0L,
-                    List(
-                      PendingEvent(
-                        TestEvent("after"),
-                        Set(secondTag),
-                        EventTypeName.of[TestEvent],
-                        false,
-                        None,
-                        Map.empty,
-                      ),
-                    ),
-                  )
-                  .void
-                  .attempt
-    yield expect(isConflict(result))
+      value  <- freshId("untagged")
+      _      <- appendUncheckedOne(store, Set.empty, value)
+      seen   <- store.readFrom(0L, EventFilter()).exists(_.payload.value == value).compile.lastOrError
+      failed <- IO(ConsistencyCheck.empty(EventFilter())).attempt
+    yield expect(seen && failed.left.exists(_.isInstanceOf[IllegalArgumentException]))
   }
 
   test("notify completes without error") { components =>
@@ -506,8 +607,7 @@ object PostgresEventStoreSuite extends IOSuite:
       tag  = Tag("external", id)
       uuid = UUID.randomUUID()
       _   <- store.append(
-             EventFilter(Set.empty, Set(tag)),
-             0L,
+             ConsistencyCheck(Map(tag -> 0L)),
              List(
                PendingEvent(
                  TestEvent("external-event"),
@@ -546,8 +646,7 @@ object PostgresEventStoreSuite extends IOSuite:
       tag  = Tag("dedup", id)
       uuid = UUID.randomUUID()
       _   <- store.append(
-             EventFilter(Set.empty, Set(tag)),
-             0L,
+             ConsistencyCheck(Map(tag -> 0L)),
              List(
                PendingEvent(TestEvent("first"), Set(tag), EventTypeName.of[TestEvent], true, Some(uuid), Map.empty),
              ),
@@ -559,8 +658,7 @@ object PostgresEventStoreSuite extends IOSuite:
                 .map(_.head.metadata.globalPosition)
       _ <-
         store.append(
-          EventFilter(Set.empty, Set(tag)),
-          pos1,
+          ConsistencyCheck(Map(tag -> pos1)),
           List(
             PendingEvent(TestEvent("duplicate"), Set(tag), EventTypeName.of[TestEvent], true, Some(uuid), Map.empty),
           ),

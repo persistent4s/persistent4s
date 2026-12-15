@@ -76,8 +76,7 @@ object EventSourcedCommandHandlerMessagesSuite extends SimpleIOSuite:
     def plainAppendCount: IO[Int] = plainAppends.get
 
     def append(
-      eventFilter: EventFilter,
-      expectedIndex: Long,
+      check: ConsistencyCheck,
       pending: List[PendingEvent[StockEvent]]*,
     ): IO[List[EventEnvelope[StockEvent]]] =
       plainAppends.update(_ + 1) *> write(pending.toList.flatten)
@@ -86,15 +85,13 @@ object EventSourcedCommandHandlerMessagesSuite extends SimpleIOSuite:
       write(pending.toList.flatten)
 
     def appendWithMessages(
-      eventFilter: EventFilter,
-      expectedIndex: Long,
+      check: ConsistencyCheck,
       outgoing: List[OutgoingMessage],
       pending: List[PendingEvent[StockEvent]]*,
     ): IO[List[EventEnvelope[StockEvent]]] =
       val flattened = pending.toList.flatten
       conflicts.modify(left => (left - 1, left)).flatMap { left =>
-        if flattened.nonEmpty && left > 0 then
-          IO.raiseError(new IndexConflictException(expectedIndex, expectedIndex + 1))
+        if flattened.nonEmpty && left > 0 then IO.raiseError(IndexConflictException(0L, 1L))
         else write(flattened) <* messages.update(_ ++ outgoing)
       }
 
@@ -103,6 +100,11 @@ object EventSourcedCommandHandlerMessagesSuite extends SimpleIOSuite:
       pending: List[PendingEvent[StockEvent]]*,
     ): IO[List[EventEnvelope[StockEvent]]] =
       write(pending.toList.flatten) <* messages.update(_ ++ outgoing)
+
+    def isCurrent(check: ConsistencyCheck): IO[Boolean] =
+      readFrom(0L, check.filter, None).compile
+        .fold(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+        .map(_ == check)
 
     def currentRevision(eventFilter: EventFilter): IO[Long] =
       events.get.map(_.lastOption.fold(0L)(_.metadata.globalPosition))

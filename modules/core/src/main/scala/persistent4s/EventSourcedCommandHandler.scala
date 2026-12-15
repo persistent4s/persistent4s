@@ -624,11 +624,9 @@ trait EventSourcedCommandHandler[C, S, A <: Event, R]:
   ): F[List[EventEnvelope[A]]] =
     run(command).flatMap(_.leftMap(mapRejection).liftTo[F])
 
-  final private case class ReplayStart(
-    state: S,
-    globalPosition: Long,
-    eventCount: Long,
-  )
+  final private case class Replay(state: S, check: ConsistencyCheck, eventCount: Long):
+
+    def globalPosition: Long = check.revisions.valuesIterator.max
 
   /** Where [[runWithMessages]] and [[runAnswering]] append, and what they enqueue for each outcome. */
   final private case class Messaging[F[_]](
@@ -666,15 +664,21 @@ trait EventSourcedCommandHandler[C, S, A <: Event, R]:
       if selection.scopeBased || readAllEventTypes then Set.empty[EventTypeName]
       else behavior.eventTypes
     val filter = EventFilter(readEventTypes, selection.tags)
-    val fingerprint = filterFingerprint(behavior.eventSchemas, selection.tags)
+    val fingerprint = filterFingerprint(behavior.eventSchemas, filter)
 
     for
-      start      <- loadSnapshot(command, selection, filter, fingerprint)
-      envelopes  <- runtime.eventStore.readFrom(start.globalPosition, filter).compile.toList
-      state      <- suspend(envelopes.foldLeft(start.state)((current, event) => behavior.evolve(command, current, event)))
-      index       = envelopes.lastOption.map(_.metadata.globalPosition).getOrElse(start.globalPosition)
-      eventCount  = start.eventCount + envelopes.size
-      _          <- saveSnapshotIfDue(command, selection, fingerprint, start.eventCount, state, index, eventCount)
+      empty    <- suspend(ConsistencyCheck.empty(filter))
+      start    <- loadSnapshot(command, selection, empty, fingerprint)
+      replayed <- runtime.eventStore.readFrom(start.globalPosition, filter).compile.fold(start) { (replay, event) =>
+                    Replay(
+                      behavior.evolve(command, replay.state, event),
+                      replay.check.observe(event.metadata),
+                      replay.eventCount + 1L,
+                    )
+                  }
+      state       = replayed.state
+      check       = replayed.check
+      _          <- saveSnapshotIfDue(command, selection, fingerprint, start.eventCount, replayed)
       validation <- suspend(behavior.validate(state, command))
       result     <- validation match
                   case Left(rejection) =>
@@ -686,7 +690,7 @@ trait EventSourcedCommandHandler[C, S, A <: Event, R]:
                         for
                           answer <- suspend(messaging.outgoing(state, command, Left(rejection))).rethrow
                           _      <- Concurrent[F].whenA(answer.nonEmpty)(
-                                 messaging.store.appendWithMessages(filter, index, answer),
+                                 messaging.store.appendWithMessages(check, answer),
                                )
                         yield Left(rejection)
                   case Right(_) =>
@@ -705,12 +709,10 @@ trait EventSourcedCommandHandler[C, S, A <: Event, R]:
                                   },
                                 )
                       append = messaging match
-                                 case None            => runtime.eventStore.append(filter, index, events)
+                                 case None            => runtime.eventStore.append(check, events)
                                  case Some(messaging) =>
                                    suspend(messaging.outgoing(state, command, Right(decided.map(_._2)))).rethrow
-                                     .flatMap(outgoing =>
-                                       messaging.store.appendWithMessages(filter, index, outgoing, events),
-                                     )
+                                     .flatMap(outgoing => messaging.store.appendWithMessages(check, outgoing, events))
                       appended <- append.adaptError { case conflict: IndexConflictException =>
                                     RetryableCommandAppendConflict(conflict)
                                   }
@@ -720,32 +722,37 @@ trait EventSourcedCommandHandler[C, S, A <: Event, R]:
   private def loadSnapshot[F[_]: Concurrent](
     command: C,
     selection: ResolvedCommandSelection,
-    filter: EventFilter,
+    empty: ConsistencyCheck,
     fingerprint: String,
-  )(using runtime: CommandRuntime[F, A]): F[ReplayStart] =
-    val cold = ReplayStart(behavior.initial, 0L, 0L)
+  )(using runtime: CommandRuntime[F, A]): F[Replay] =
+    val cold = Replay(behavior.initial, empty, 0L)
+    val filter = empty.filter
 
     (behavior.snapshot, runtime.snapshots) match
       case (Some(definition), Some(store)) =>
         val load =
           suspend(definition.key(command, selection)).flatMap { key =>
             store.load(definition.id, key, definition.version).flatMap {
-              case Some(snapshot)
-                  if snapshot.filterFingerprint == fingerprint &&
-                    snapshot.globalPosition >= 0L &&
-                    snapshot.eventCount >= 0L =>
-                runtime.eventStore.currentRevision(filter).flatMap { currentRevision =>
-                  if snapshot.globalPosition > currentRevision then
-                    store.delete(definition.id, key, definition.version).as(cold)
-                  else
-                    definition.codec.decode(snapshot.payload) match
-                      case Right(state) =>
-                        Concurrent[F].pure(ReplayStart(state, snapshot.globalPosition, snapshot.eventCount))
-                      case Left(_) =>
-                        store.delete(definition.id, key, definition.version).as(cold)
+              case Some(snapshot) =>
+                val revisions = snapshot.scopeRevisions.filter { positions =>
+                  snapshot.filterFingerprint == fingerprint && snapshot.eventCount > 0L &&
+                  positions.keySet == filter.tags.map(_.value) && positions.values.forall(_ >= 0L) &&
+                  positions.valuesIterator.max == snapshot.globalPosition && snapshot.globalPosition > 0L
                 }
-              case Some(_) =>
-                store.delete(definition.id, key, definition.version).as(cold)
+                def discard = store.delete(definition.id, key, definition.version).as(cold)
+                revisions match
+                  case None            => discard
+                  case Some(positions) =>
+                    runtime.eventStore.currentRevision(filter).flatMap { latest =>
+                      if snapshot.globalPosition > latest then discard
+                      else
+                        definition.codec.decode(snapshot.payload) match
+                          case Left(_)      => discard
+                          case Right(state) =>
+                            val check =
+                              empty.copy(revisions = filter.tags.iterator.map(t => t -> positions(t.value)).toMap)
+                            Concurrent[F].pure(Replay(state, check, snapshot.eventCount))
+                    }
               case None => Concurrent[F].pure(cold)
             }
           }
@@ -760,34 +767,40 @@ trait EventSourcedCommandHandler[C, S, A <: Event, R]:
     selection: ResolvedCommandSelection,
     fingerprint: String,
     previousCount: Long,
-    state: S,
-    globalPosition: Long,
-    eventCount: Long,
+    replay: Replay,
   )(using runtime: CommandRuntime[F, A]): F[Unit] =
     (behavior.snapshot, runtime.snapshots) match
       case (Some(definition), Some(store))
-          if eventCount > 0 && eventCount / definition.every > previousCount / definition.every =>
-        val save =
-          for
-            payload <- suspend(definition.codec.encode(state))
-            key     <- suspend(definition.key(command, selection))
-            _       <- store.save(
-                   definition.id,
-                   key,
-                   definition.version,
-                   StoredCommandSnapshot(globalPosition, eventCount, fingerprint, payload),
-                 )
-          yield ()
+          if replay.eventCount > 0 && replay.eventCount / definition.every > previousCount / definition.every =>
+        // Validate before caching even on rejection or no-op. After the locks are released, any future
+        // matching write will have a higher position. A stale replay is never a safe snapshot prefix.
+        val save = runtime.eventStore.isCurrent(replay.check).flatMap {
+          case false => Concurrent[F].unit
+          case true  =>
+            val positions = replay.check.revisions.map { case (tag, position) => tag.value -> position }
+            for
+              payload <- suspend(definition.codec.encode(replay.state))
+              key     <- suspend(definition.key(command, selection))
+              _       <-
+                store.save(
+                  definition.id,
+                  key,
+                  definition.version,
+                  StoredCommandSnapshot(replay.globalPosition, replay.eventCount, fingerprint, payload, Some(positions)),
+                )
+            yield ()
+        }
 
         definition.failureMode match
           case SnapshotFailureMode.BestEffort => save.handleError(_ => ())
           case SnapshotFailureMode.Strict     => save
       case _ => Concurrent[F].unit
 
-  private def filterFingerprint(eventSchemas: Set[EventStorageSchema], scopeTags: Set[Tag]): String =
+  private def filterFingerprint(eventSchemas: Set[EventStorageSchema], filter: EventFilter): String =
     val eventTypes = canonical(eventSchemas.map(schema => s"${schema.eventType.value}@${schema.version}"))
-    val tags = canonical(scopeTags.map(_.value))
-    s"events=$eventTypes;scopes=$tags"
+    val tags = canonical(filter.tags.map(_.value))
+    val selected = canonical(filter.eventTypes.map(_.value))
+    s"v2;events=$eventTypes;scopes=$tags;types=$selected"
 
   private def suspend[F[_]: Concurrent, B](value: => B): F[B] =
     try Concurrent[F].pure(value)

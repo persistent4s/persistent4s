@@ -208,7 +208,15 @@ object PostgresDomainSuite extends IOSuite:
         alphaType = EventTypeName.of[AlphaEvent]
         mapped    = alpha.mapEventStore { store =>
                    new EventStore[IO, AlphaEvent] with EventNotification[IO]:
-                     export store.{append, appendUnchecked, currentRevision, cursorAt, notification, readFrom}
+                     export store.{
+                       append,
+                       appendUnchecked,
+                       currentRevision,
+                       isCurrent,
+                       cursorAt,
+                       notification,
+                       readFrom,
+                     }
                      override def storageSchema(event: AlphaEvent): Option[EventStorageSchema] =
                        store.storageSchema(event)
                      def readForProjection(after: ReadCursor, filter: EventFilter, limit: Int)

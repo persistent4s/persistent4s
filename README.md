@@ -104,6 +104,37 @@ Projection names must be unique across the domains of a module, because checkpoi
 keyed by name: starting a projection whose name is already running fails with `DuplicateProjectionNames`. Only one
 domain per module may enable the event outbox, since its relay decodes every queued event with that domain's codec.
 
+## Optimistic concurrency
+
+A command must select at least one tag. Include every history that can change its decision. Each event must carry
+the tags of the histories it changes, including usage tags that the command itself may never read. A projection or
+an ordinary read can still select all events with `EventFilter()`.
+
+Command handlers record the last position seen **for each selected tag** during replay. An empty history starts
+at zero. An event matching multiple tags advances all of them and passes through the reducer once. A late commit
+can change one tag while leaving the maximum position of the union unchanged.
+
+PostgreSQL locks the union of selected and emitted tags in a consistent order before assigning positions.
+After acquiring the locks, it checks all selected tags with the same event type constraints as replay. A mismatch
+raises `IndexConflictException` and the handler retries from a fresh read. Unchecked appends lock their emitted
+tags too, including broker imports. They skip revision validation.
+
+### Upgrading from 0.4.0-RC16
+
+- Recompile stores and decorators. Replace `append(filter, index, events)` with `append(check, events)` and
+  `appendWithMessages(filter, index, messages, events)` with `appendWithMessages(check, messages, events)`.
+  Forward `isCurrent(check)` through every decorator. Command handlers with nonempty scopes need no changes.
+- For manual appends, fold `ConsistencyCheck.empty(filter)` alongside the decision state, calling
+  `check.observe(envelope.metadata)` for every matching event. Preserve tags that have no events.
+  `currentRevision(filter)` returns a single position for read operations and cannot validate a multi-tag decision.
+- Stop all old writers, including importers, before switching versions. Every writer must use the same locking
+  protocol. Keep history immutable and use an increasing, noncycling event sequence with `CACHE 1`.
+  Verify that `event_tags` contains exactly the tags in each event's metadata before upgrading an existing store.
+- Startup adds the nullable `scope_revisions JSONB` column to `command_snapshots`. If a separate role owns migrations,
+  apply `ALTER TABLE persistent4s.command_snapshots ADD COLUMN IF NOT EXISTS scope_revisions JSONB` in the configured
+  schema. Existing cached snapshots are discarded on use. New snapshots are validated under the tag locks before
+  saving. Events, projection checkpoints and CDC offsets stay in place.
+
 ## Event definitions
 
 Events only need their fields and JSON codecs:

@@ -26,38 +26,22 @@ trait EventStore[F[_], A <: Event]:
     */
   def storageSchema(event: A): Option[EventStorageSchema] = None
 
-  /** Return the global position of the latest event matching `eventFilter`, or `0` when none exists. This is the
-    * authoritative revision used by optimistic concurrency and to validate disposable command snapshots.
-    */
+  /** Highest visible matching position, or zero when empty. A late commit can leave this maximum unchanged. */
   def currentRevision(eventFilter: EventFilter): F[Long]
 
-  /** Append events to the event store using optimistic concurrency control.
+  /** Validate a replay before caching it. Synchronize with writers as in [[append]] so that no matching event can
+    * subsequently become visible at or below the replayed position. This does not reserve a future append.
+    */
+  def isCurrent(check: ConsistencyCheck): F[Boolean]
+
+  /** Atomically compare every selected tag and append the ordered, flattened event groups. A mismatch raises
+    * [[IndexConflictException]] without writing anything. Empty groups alone are a no-op.
     *
-    * The `expectedIndex` must equal the global position of the most recent event that matches `eventFilter`. Any
-    * mismatch (behind or ahead of the authoritative revision) raises [[IndexConflictException]] with no events written.
-    * Pass `expectedIndex = 0` when no prior matching events are expected (i.e. this is the first append for that filter
-    * scope).
-    *
-    * The `events` parameter is variadic so that callers who build events in separate groups can pass multiple lists
-    * without flattening them first. All lists are treated as a single ordered sequence — there is no semantic
-    * difference between one list of N events and N lists of one event each.
-    *
-    * If all lists are empty the call is a no-op: no events are written and no notification is emitted.
-    *
-    * @param eventFilter
-    *   the filter used to determine the concurrency scope (which prior events are checked for conflicts)
-    * @param expectedIndex
-    *   the global position of the last known matching event, or 0 if none are expected
-    * @param events
-    *   each events represented as a [[PendingEvent]] carrying its payload, tags, type name, external flag, optional id,
-    *   and headers
-    * @return
-    *   a F[List[EventEnvelope[A]]] that completes when the events have been written, or fails with
-    *   [[IndexConflictException]] on conflict
+    * Serialize writers on all read and emitted tags before assigning positions, including [[appendUnchecked]] on its
+    * emitted tags. Only tags selected for replay participate in revision validation.
     */
   def append(
-    eventFilter: EventFilter,
-    expectedIndex: Long,
+    check: ConsistencyCheck,
     events: List[PendingEvent[A]]*,
   ): F[List[EventEnvelope[A]]]
 

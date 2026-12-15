@@ -38,7 +38,7 @@ import scala.annotation.unused
   */
 trait CommandHandler[C, S, E <: Event]:
 
-  /** Which tags to read from the event store for this command. */
+  /** Select at least one tag covering the histories that affect this command. */
   def tags(command: C): Set[Tag]
 
   /** The event types that this handler is interested in for building the state. If not specified, all events with the
@@ -162,17 +162,25 @@ trait CommandHandler[C, S, E <: Event]:
         Concurrent[F].raiseError(e)
     }
 
+  private def replay[F[_]: Concurrent](command: C, tags: Set[Tag])(using
+    store: EventStore[F, E],
+  ): F[(S, ConsistencyCheck)] =
+    val filter = EventFilter(eventTypes.getOrElse(Set.empty), tags)
+    suspend((initial, ConsistencyCheck.empty(filter))).flatMap { start =>
+      store.readFrom(0L, filter).compile.fold(start) { case ((state, check), event) =>
+        (evolve(command, state, event.payload), check.observe(event.metadata))
+      }
+    }
+
   private def attempt[F[_]: Concurrent](
     command: C,
   )(using eventStore: EventStore[F, E]): F[List[EventEnvelope[E]]] =
     for
-      tags      <- suspend(tags(command))
-      filter     = EventFilter(eventTypes.getOrElse(Set.empty), tags)
-      envelopes <- eventStore.readFrom(0L, filter).compile.toList
-      state     <- suspend(envelopes.foldLeft(initial)((s, env) => evolve(command, s, env.payload)))
-      index      = envelopes.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
-      result    <- suspend(validate(state, command))
-      _         <- result match
+      tags          <- suspend(tags(command))
+      replayed      <- replay(command, tags)
+      (state, check) = replayed
+      result        <- suspend(validate(state, command))
+      _             <- result match
              case Left(e)  => Concurrent[F].raiseError(e)
              case Right(_) => Concurrent[F].unit
       decided      <- suspend(decide(state, command, tags))
@@ -183,7 +191,7 @@ trait CommandHandler[C, S, E <: Event]:
                       isExternal = false, id = None, headers = eventHeaders),
                   ),
                 )
-      appendedEvents <- eventStore.append(filter, index, events)
+      appendedEvents <- eventStore.append(check, events)
     yield appendedEvents
 
   /** [[attempt]] with the handler's [[messages]] enqueued in the same transaction.
@@ -199,19 +207,17 @@ trait CommandHandler[C, S, E <: Event]:
     eventStore: EventStore[F, E] & TransactionalMessages[F, E],
   ): F[Either[Throwable, List[EventEnvelope[E]]]] =
     for
-      tags      <- suspend(tags(command))
-      filter     = EventFilter(eventTypes.getOrElse(Set.empty), tags)
-      envelopes <- eventStore.readFrom(0L, filter).compile.toList
-      state     <- suspend(envelopes.foldLeft(initial)((s, env) => evolve(command, s, env.payload)))
-      index      = envelopes.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
-      validated <- suspend(validate(state, command))
-      outcome   <- validated match
+      tags          <- suspend(tags(command))
+      replayed      <- replay(command, tags)
+      (state, check) = replayed
+      validated     <- suspend(validate(state, command))
+      outcome       <- validated match
                    case Left(rejection) =>
                      // No events, so there is no local invariant to protect and `appendWithMessages` skips the
                      // conflict check — a saga's answer to the rejection is enqueued on its own.
                      for
                        answer <- suspend(outgoing(state, command, Left(rejection))).rethrow
-                       _      <- Concurrent[F].whenA(answer.nonEmpty)(eventStore.appendWithMessages(filter, index, answer))
+                       _      <- Concurrent[F].whenA(answer.nonEmpty)(eventStore.appendWithMessages(check, answer))
                      yield Left(rejection)
                    case Right(_) =>
                      for
@@ -225,7 +231,7 @@ trait CommandHandler[C, S, E <: Event]:
                                isExternal = false, id = None, headers = eventHeaders),
                            ),
                          )
-                       appended <- eventStore.appendWithMessages(filter, index, enqueued, events)
+                       appended <- eventStore.appendWithMessages(check, enqueued, events)
                      yield Right(appended)
     yield outcome
 

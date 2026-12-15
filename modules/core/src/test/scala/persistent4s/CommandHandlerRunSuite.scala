@@ -50,33 +50,30 @@ object CommandHandlerRunSuite extends SimpleIOSuite:
     def getMessages: F[Vector[OutgoingMessage]] = outbox.get
 
     override def append(
-      filter: EventFilter,
-      expectedIndex: Long,
+      check: ConsistencyCheck,
       events: List[PendingEvent[A]]*,
     ): F[List[EventEnvelope[A]]] =
       store.modify { currentEvents =>
-        val incomingTags = events.flatten.flatMap(_.tags).toSet
-        val relevantEvents = currentEvents.filter(env => env.metadata.tags.exists(incomingTags.contains))
-        val actualIndex = relevantEvents.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
-        if actualIndex != expectedIndex then
-          (currentEvents, Left(new IndexConflictException(expectedIndex, actualIndex)))
-        else
-          val lastGlobalPosition = currentEvents.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
-          val newEvents = events.flatten.zipWithIndex.map { case (pending, i) =>
-            EventEnvelope(
-              EventMetadata(
-                globalPosition = lastGlobalPosition + i.toLong + 1L,
-                id = pending.id.getOrElse(UUID.randomUUID()),
-                tags = pending.tags,
-                eventType = pending.eventType,
-                isExternal = pending.isExternal,
-                timestamp = java.time.Instant.now(),
-                headers = pending.headers,
-              ),
-              pending.payload,
-            )
-          }
-          (currentEvents ++ newEvents, Right(newEvents.toList))
+        val actual = currentEvents.foldLeft(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+        check.conflict(actual.revisions) match
+          case Some(error) => (currentEvents, Left(error))
+          case None        =>
+            val lastGlobalPosition = currentEvents.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
+            val newEvents = events.flatten.zipWithIndex.map { case (pending, i) =>
+              EventEnvelope(
+                EventMetadata(
+                  globalPosition = lastGlobalPosition + i.toLong + 1L,
+                  id = pending.id.getOrElse(UUID.randomUUID()),
+                  tags = pending.tags,
+                  eventType = pending.eventType,
+                  isExternal = pending.isExternal,
+                  timestamp = java.time.Instant.now(),
+                  headers = pending.headers,
+                ),
+                pending.payload,
+              )
+            }
+            (currentEvents ++ newEvents, Right(newEvents.toList))
       }.flatMap {
         case Left(error)   => Async[F].raiseError(error)
         case Right(result) => Async[F].pure(result)
@@ -89,17 +86,14 @@ object CommandHandlerRunSuite extends SimpleIOSuite:
       * transaction gives and the tests rely on: an append that loses a conflict leaves no message behind.
       */
     override def appendWithMessages(
-      eventFilter: EventFilter,
-      expectedIndex: Long,
+      check: ConsistencyCheck,
       messages: List[OutgoingMessage],
       events: List[PendingEvent[A]]*,
     ): F[List[EventEnvelope[A]]] =
       if events.flatten.isEmpty then
-        // Per TransactionalMessages: nothing is being written, so `expectedIndex` is ignored rather than checked and
-        // the messages are enqueued on their own. Checking it would also be meaningless here — this fake derives the
-        // actual index from the tags of the events being appended, and there are none.
+        // A message-only answer has no event history to protect.
         outbox.update(_ ++ messages).as(List.empty)
-      else append(eventFilter, expectedIndex, events*).flatTap(_ => outbox.update(_ ++ messages))
+      else append(check, events*).flatTap(_ => outbox.update(_ ++ messages))
 
     override def appendUncheckedWithMessages(
       messages: List[OutgoingMessage],
@@ -107,6 +101,11 @@ object CommandHandlerRunSuite extends SimpleIOSuite:
     ): F[List[EventEnvelope[A]]] =
       // `appendUnchecked` above is a stub, so this only carries the messages; nothing here calls it.
       outbox.update(_ ++ messages) *> appendUnchecked(events*)
+
+    def isCurrent(check: ConsistencyCheck): F[Boolean] =
+      readFrom(0L, check.filter, None).compile
+        .fold(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+        .map(_ == check)
 
     def currentRevision(eventFilter: EventFilter): F[Long] =
       readFrom(0L, eventFilter, None).compile.toList
@@ -206,25 +205,25 @@ object CommandHandlerRunSuite extends SimpleIOSuite:
   ): MessagingStore[A] =
     new EventStore[IO, A] with TransactionalMessages[IO, A]:
       def append(
-        filter: EventFilter,
-        expectedIndex: Long,
+        check: ConsistencyCheck,
         events: List[PendingEvent[A]]*,
       ): IO[List[EventEnvelope[A]]] =
-        underlying.append(filter, expectedIndex, events*)
+        underlying.append(check, events*)
       def appendUnchecked(events: List[PendingEvent[A]]*): IO[List[EventEnvelope[A]]] =
         underlying.appendUnchecked(events*)
       def appendWithMessages(
-        eventFilter: EventFilter,
-        expectedIndex: Long,
+        check: ConsistencyCheck,
         messages: List[OutgoingMessage],
         events: List[PendingEvent[A]]*,
       ): IO[List[EventEnvelope[A]]] =
-        underlying.appendWithMessages(eventFilter, expectedIndex, messages, events*)
+        underlying.appendWithMessages(check, messages, events*)
       def appendUncheckedWithMessages(
         messages: List[OutgoingMessage],
         events: List[PendingEvent[A]]*,
       ): IO[List[EventEnvelope[A]]] =
         underlying.appendUncheckedWithMessages(messages, events*)
+      def isCurrent(check: ConsistencyCheck): IO[Boolean] = underlying.isCurrent(check)
+
       def currentRevision(eventFilter: EventFilter): IO[Long] =
         readFrom(0L, eventFilter, None).compile.toList
           .map(_.lastOption.map(_.metadata.globalPosition).getOrElse(0L))
@@ -402,8 +401,7 @@ object CommandHandlerRunSuite extends SimpleIOSuite:
   private def seedStudentCreated(store: InMemoryEventStore[IO, TestEvent], studentId: String): IO[Unit] =
     store
       .append(
-        EventFilter(),
-        0L,
+        ConsistencyCheck(Map(studentTag(studentId) -> 0L)),
         List(
           PendingEvent(
             TestEvent.StudentCreated(studentId),
@@ -439,8 +437,7 @@ object CommandHandlerRunSuite extends SimpleIOSuite:
     for
       store <- InMemoryEventStore.make[IO, TestEvent]
       _     <- store.append(
-             EventFilter(),
-             0L,
+             ConsistencyCheck(Map(studentTag("1") -> 0L)),
              List(
                PendingEvent(
                  TestEvent.StudentCreated("1"),
@@ -569,8 +566,7 @@ object CommandHandlerRunSuite extends SimpleIOSuite:
     for
       store <- InMemoryEventStore.make[IO, TestEvent]
       _     <- store.append(
-             EventFilter(),
-             0L,
+             ConsistencyCheck(Map(studentTag("1") -> 0L)),
              List(
                PendingEvent(
                  TestEvent.StudentCreated("1"),

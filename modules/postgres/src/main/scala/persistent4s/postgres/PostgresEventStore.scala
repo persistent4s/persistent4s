@@ -105,11 +105,10 @@ final class PostgresEventStore[F[_]: Async: Logger: SecureRandom, A <: Event] pr
     sessions.use(session => currentRevision(session, eventFilter.tags, eventFilter.eventTypes))
 
   override def append(
-    eventFilter: EventFilter,
-    expectedIndex: Long,
+    check: ConsistencyCheck,
     events: List[PendingEvent[A]]*,
   ): F[List[EventEnvelope[A]]] =
-    runAppend(Some((eventFilter, expectedIndex)), events.flatten.toList, Nil)
+    runAppend(Some(check), events.flatten.toList, Nil)
 
   override def appendUnchecked(
     events: List[PendingEvent[A]]*,
@@ -118,12 +117,11 @@ final class PostgresEventStore[F[_]: Async: Logger: SecureRandom, A <: Event] pr
 
   /** Atomic append with optimistic-concurrency check, plus message enqueue in the same transaction. */
   override def appendWithMessages(
-    eventFilter: EventFilter,
-    expectedIndex: Long,
+    check: ConsistencyCheck,
     messages: List[OutgoingMessage],
     events: List[PendingEvent[A]]*,
   ): F[List[EventEnvelope[A]]] =
-    runAppend(Some((eventFilter, expectedIndex)), events.flatten.toList, messages)
+    runAppend(Some(check), events.flatten.toList, messages)
 
   /** Atomic append without OCC, plus message enqueue in the same transaction. */
   override def appendUncheckedWithMessages(
@@ -136,7 +134,7 @@ final class PostgresEventStore[F[_]: Async: Logger: SecureRandom, A <: Event] pr
     * message enqueues, then the notifications — all committed together or not at all.
     */
   private def runAppend(
-    occ: Option[(EventFilter, Long)],
+    occ: Option[ConsistencyCheck],
     flatEvents: List[PendingEvent[A]],
     messages: List[OutgoingMessage],
   ): F[List[EventEnvelope[A]]] =
@@ -145,11 +143,15 @@ final class PostgresEventStore[F[_]: Async: Logger: SecureRandom, A <: Event] pr
       sessions.use { session =>
         session.transaction(TransactionIsolationLevel.ReadCommitted, TransactionAccessMode.ReadWrite).use { _ =>
           for
-            _ <- occ match
-                   case Some((filter, expectedIndex)) if flatEvents.nonEmpty =>
-                     acquireAppendLocks(session, filter.tags) *>
-                       checkForConflicts(session, filter.tags, filter.eventTypes, expectedIndex)
-                   case _ => Async[F].unit
+            // Even unchecked imports must serialize on their write tags before nextval. Message-only
+            // transactions have no event history to protect.
+            _ <-
+              if flatEvents.isEmpty then Async[F].unit
+              else
+                val tags = flatEvents.iterator.flatMap(_.tags).toSet ++ occ.iterator.flatMap(_.revisions.keysIterator)
+                acquireAppendLocks(session, tags) *> occ.traverse_ { check =>
+                  conflict(session, check).flatMap(_.fold(Async[F].unit)(Async[F].raiseError[Unit]))
+                }
             envelopes <- if flatEvents.nonEmpty then insertEvents(session, flatEvents) else Async[F].pure(List.empty)
             _         <- enqueueMessages(session, messages)
             _         <-
@@ -305,18 +307,22 @@ final class PostgresEventStore[F[_]: Async: Logger: SecureRandom, A <: Event] pr
   def notify(n: EventStoreNotification): F[Unit] =
     sessions.use(_.channel(channelId).notify(PostgresNotification.encode(n)))
 
-  private def checkForConflicts(
-    session: Session[F],
-    tags: Set[Tag],
-    eventTypes: Set[EventTypeName],
-    expectedIndex: Long,
-  ): F[Unit] =
-    for
-      actualIndex <- currentRevision(session, tags, eventTypes)
-      _           <-
-        if actualIndex != expectedIndex then Async[F].raiseError(IndexConflictException(expectedIndex, actualIndex))
-        else Async[F].unit
-    yield ()
+  override def isCurrent(check: ConsistencyCheck): F[Boolean] =
+    sessions.use { session =>
+      session.transaction(TransactionIsolationLevel.ReadCommitted, TransactionAccessMode.ReadWrite).use { _ =>
+        acquireAppendLocks(session, check.revisions.keySet) *> conflict(session, check).map(_.isEmpty)
+      }
+    }
+
+  // Use a separate READ COMMITTED statement after the locks, so a writer that committed while we waited is visible.
+  private def conflict(session: Session[F], check: ConsistencyCheck): F[Option[IndexConflictException]] =
+    val tags = Arr(check.revisions.keysIterator.map(_.value).toList*)
+    val rows = if check.eventTypes.isEmpty then session.execute(revisionsByTagQuery)(tags)
+    else session.execute(filteredRevisionsByTagQuery)(tags *: Arr(check.eventTypes.toList.map(_.value)*) *: EmptyTuple)
+    rows.map { result =>
+      val positions = result.map { case tag *: position *: EmptyTuple => tag -> position }.toMap
+      check.conflict(tag => positions(tag.value))
+    }
 
   private def currentRevision(
     session: Session[F],
@@ -342,9 +348,8 @@ final class PostgresEventStore[F[_]: Async: Logger: SecureRandom, A <: Event] pr
     session: Session[F],
     tags: Set[Tag],
   ): F[Unit] =
-    val sortedTags = tags.toList.map(_.value).sorted
-    if sortedTags.isEmpty then Async[F].unit
-    else session.execute(acquireTagLocksQuery)(Arr(sortedTags*)).void
+    if tags.isEmpty then Async[F].unit
+    else session.execute(acquireTagLocksQuery)(Arr(tags.toList.map(_.value)*)).void
 
   private def insertEvents(
     session: Session[F],
@@ -518,8 +523,8 @@ object PostgresEventStore:
 
     val acquireTagLocksQuery: Query[Arr[String], String] =
       sql"""
-        SELECT pg_advisory_xact_lock(hashtextextended(t.tag, 0))::text
-        FROM (SELECT unnest($_text) AS tag ORDER BY 1) AS t
+        SELECT pg_advisory_xact_lock(t.lock_key)::text
+        FROM (SELECT DISTINCT hashtextextended(tag, 0) AS lock_key FROM unnest($_text) AS tags(tag) ORDER BY 1) AS t
       """.query(text)
 
     def eventsByIdQuery(n: Int): Query[List[UUID], EventRow] =
@@ -568,6 +573,25 @@ object PostgresEventStore:
         FROM #${schema.events}
         WHERE event_type = ANY(ARRAY[${text.list(numEventTypes)}])
       """.query(int8)
+
+    val revisionsByTagQuery: Query[Arr[String], String *: Long *: EmptyTuple] =
+      sql"""
+        SELECT t.tag, COALESCE((
+          SELECT MAX(et.sequence_number) FROM #${schema.eventTags} et WHERE et.tag = t.tag
+        ), 0)
+        FROM unnest($_text) AS t(tag)
+      """.query(text *: int8)
+
+    val filteredRevisionsByTagQuery: Query[Arr[String] *: Arr[String] *: EmptyTuple, String *: Long *: EmptyTuple] =
+      sql"""
+        SELECT t.tag, COALESCE(per_tag.latest, 0)
+        FROM unnest($_text) AS t(tag)
+        CROSS JOIN LATERAL (
+          SELECT MAX(et.sequence_number) AS latest
+          FROM #${schema.eventTags} et JOIN #${schema.events} e USING (sequence_number)
+          WHERE et.tag = t.tag AND e.event_type = ANY($_text)
+        ) AS per_tag
+      """.query(text *: int8)
 
     val lastSequenceByTagsQuery: Query[Arr[String], Long] =
       sql"""

@@ -47,7 +47,7 @@ object SyncCommandHandlerSuite extends SimpleIOSuite:
 
   private val handler: CommandHandler[CreateMany, Unit, TestEvent] =
     new CommandHandler[CreateMany, Unit, TestEvent]:
-      def tags(command: CreateMany): Set[Tag] = command.ids.map(entityTag).toSet
+      def tags(command: CreateMany): Set[Tag] = command.ids.map(entityTag).toSet + Tag("batch", "create")
       def initial: Unit = ()
       def evolve(command: CreateMany, state: Unit, event: TestEvent): Unit = ()
       def validate(state: Unit, command: CreateMany): Either[Throwable, Unit] = Right(())
@@ -66,8 +66,7 @@ object SyncCommandHandlerSuite extends SimpleIOSuite:
     def getAll: IO[Vector[EventEnvelope[TestEvent]]] = events.get
 
     def append(
-      eventFilter: EventFilter,
-      expectedIndex: Long,
+      check: ConsistencyCheck,
       evts: List[PendingEvent[TestEvent]]*,
     ): IO[List[EventEnvelope[TestEvent]]] =
       events.modify { current =>
@@ -92,6 +91,11 @@ object SyncCommandHandlerSuite extends SimpleIOSuite:
     def appendUnchecked(
       events: List[PendingEvent[TestEvent]]*,
     ): IO[List[EventEnvelope[TestEvent]]] = IO.pure(List.empty)
+
+    def isCurrent(check: ConsistencyCheck): IO[Boolean] =
+      readFrom(0L, check.filter, None).compile
+        .fold(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+        .map(_ == check)
 
     def currentRevision(eventFilter: EventFilter): IO[Long] =
       readFrom(0L, eventFilter, None).compile.toList
@@ -124,8 +128,7 @@ object SyncCommandHandlerSuite extends SimpleIOSuite:
   ) extends EventStore[IO, TestEvent]:
 
     def append(
-      eventFilter: EventFilter,
-      expectedIndex: Long,
+      check: ConsistencyCheck,
       evts: List[PendingEvent[TestEvent]]*,
     ): IO[List[EventEnvelope[TestEvent]]] =
       for
@@ -156,6 +159,11 @@ object SyncCommandHandlerSuite extends SimpleIOSuite:
     def appendUnchecked(
       events: List[PendingEvent[TestEvent]]*,
     ): IO[List[EventEnvelope[TestEvent]]] = IO.pure(List.empty)
+
+    def isCurrent(check: ConsistencyCheck): IO[Boolean] =
+      readFrom(0L, check.filter, None).compile
+        .fold(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+        .map(_ == check)
 
     def currentRevision(eventFilter: EventFilter): IO[Long] =
       readFrom(0L, eventFilter, None).compile.toList

@@ -71,38 +71,39 @@ object CommandHandlerSuite extends SimpleIOSuite:
   final class InMemoryStore[A <: Event](ref: Ref[IO, Vector[EventEnvelope[A]]]) extends EventStore[IO, A]:
 
     def append(
-      eventFilter: EventFilter,
-      expectedIndex: Long,
+      check: ConsistencyCheck,
       evts: List[PendingEvent[A]]*,
     ): IO[List[EventEnvelope[A]]] =
       ref.modify { current =>
-        val relevant = current.filter { env =>
-          (eventFilter.tags.isEmpty || env.metadata.tags.exists(eventFilter.tags.contains)) &&
-          (eventFilter.eventTypes.isEmpty || eventFilter.eventTypes.contains(env.metadata.eventType))
-        }
-        val actualIdx = relevant.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
-        if actualIdx != expectedIndex then (current, Left(IndexConflictException(expectedIndex, actualIdx)))
-        else
-          val last = current.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
-          val newEvt = evts.flatten.zipWithIndex.map { case (pending, i) =>
-            EventEnvelope(
-              EventMetadata(
-                last + i.toLong + 1L,
-                pending.id.getOrElse(UUID.randomUUID()),
-                pending.tags,
-                pending.eventType,
-                pending.isExternal,
-                java.time.Instant.now(),
-                pending.headers,
-              ),
-              pending.payload,
-            )
-          }
-          (current ++ newEvt, Right(newEvt.toList))
+        val actual = current.foldLeft(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+        check.conflict(actual.revisions) match
+          case Some(error) => (current, Left(error))
+          case None        =>
+            val last = current.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
+            val newEvt = evts.flatten.zipWithIndex.map { case (pending, i) =>
+              EventEnvelope(
+                EventMetadata(
+                  last + i.toLong + 1L,
+                  pending.id.getOrElse(UUID.randomUUID()),
+                  pending.tags,
+                  pending.eventType,
+                  pending.isExternal,
+                  java.time.Instant.now(),
+                  pending.headers,
+                ),
+                pending.payload,
+              )
+            }
+            (current ++ newEvt, Right(newEvt.toList))
       }.flatMap(_.fold(IO.raiseError, IO.pure))
 
     def appendUnchecked(evts: List[PendingEvent[A]]*): IO[List[EventEnvelope[A]]] =
       IO.pure(List.empty) // not needed for these tests
+
+    def isCurrent(check: ConsistencyCheck): IO[Boolean] =
+      readFrom(0L, check.filter, None).compile
+        .fold(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+        .map(_ == check)
 
     def currentRevision(eventFilter: EventFilter): IO[Long] =
       readFrom(0L, eventFilter, None).compile.toList
@@ -154,8 +155,7 @@ object CommandHandlerSuite extends SimpleIOSuite:
       storeRef     <- Ref.of[IO, Vector[EventEnvelope[TestEvent]]](Vector.empty)
       conflictStore = new EventStore[IO, TestEvent]:
                         def append(
-                          ef: EventFilter,
-                          ei: Long,
+                          check: ConsistencyCheck,
                           evts: List[PendingEvent[TestEvent]]*,
                         ): IO[List[EventEnvelope[TestEvent]]] =
                           attemptsRef.update(_ + 1) *> IO.raiseError(IndexConflictException(0L, 1L))
@@ -163,6 +163,11 @@ object CommandHandlerSuite extends SimpleIOSuite:
                           evts: List[PendingEvent[TestEvent]]*,
                         ): IO[List[EventEnvelope[TestEvent]]] =
                           IO.pure(List.empty)
+                        def isCurrent(check: ConsistencyCheck): IO[Boolean] =
+                          readFrom(0L, check.filter, None).compile
+                            .fold(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+                            .map(_ == check)
+
                         def currentRevision(eventFilter: EventFilter): IO[Long] =
                           readFrom(0L, eventFilter, None).compile.toList
                             .map(_.lastOption.map(_.metadata.globalPosition).getOrElse(0L))

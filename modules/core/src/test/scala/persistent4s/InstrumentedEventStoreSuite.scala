@@ -49,35 +49,39 @@ object InstrumentedEventStoreSuite extends SimpleIOSuite:
         (f.tags.isEmpty || env.metadata.tags.exists(f.tags.contains))
 
     def append(
-      eventFilter: EventFilter,
-      expectedIndex: Long,
+      check: ConsistencyCheck,
       evts: List[PendingEvent[TestEvent]]*,
     ): IO[List[EventEnvelope[TestEvent]]] =
       ref.modify { current =>
-        val relevant = current.filter(matches(_, eventFilter))
-        val actualIdx = relevant.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
-        if actualIdx != expectedIndex then (current, Left(IndexConflictException(expectedIndex, actualIdx)))
-        else
-          val last = current.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
-          val newEvts = evts.flatten.zipWithIndex.map { case (pending, i) =>
-            EventEnvelope(
-              EventMetadata(
-                last + i.toLong + 1L,
-                pending.id.getOrElse(UUID.randomUUID()),
-                pending.tags,
-                pending.eventType,
-                pending.isExternal,
-                java.time.Instant.now(),
-                pending.headers,
-              ),
-              pending.payload,
-            )
-          }
-          (current ++ newEvts, Right(newEvts.toList))
+        val actual = current.foldLeft(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+        check.conflict(actual.revisions) match
+          case Some(error) => (current, Left(error))
+          case None        =>
+            val last = current.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
+            val newEvts = evts.flatten.zipWithIndex.map { case (pending, i) =>
+              EventEnvelope(
+                EventMetadata(
+                  last + i.toLong + 1L,
+                  pending.id.getOrElse(UUID.randomUUID()),
+                  pending.tags,
+                  pending.eventType,
+                  pending.isExternal,
+                  java.time.Instant.now(),
+                  pending.headers,
+                ),
+                pending.payload,
+              )
+            }
+            (current ++ newEvts, Right(newEvts.toList))
       }.flatMap(_.fold(IO.raiseError, IO.pure))
 
     def appendUnchecked(evts: List[PendingEvent[TestEvent]]*): IO[List[EventEnvelope[TestEvent]]] =
       IO.pure(List.empty) // not needed for these tests
+
+    def isCurrent(check: ConsistencyCheck): IO[Boolean] =
+      readFrom(0L, check.filter, None).compile
+        .fold(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+        .map(_ == check)
 
     def currentRevision(eventFilter: EventFilter): IO[Long] =
       readFrom(0L, eventFilter, None).compile.toList
@@ -103,13 +107,17 @@ object InstrumentedEventStoreSuite extends SimpleIOSuite:
   final class ConflictingStore extends EventStore[IO, TestEvent]:
 
     def append(
-      eventFilter: EventFilter,
-      expectedIndex: Long,
+      check: ConsistencyCheck,
       evts: List[PendingEvent[TestEvent]]*,
     ): IO[List[EventEnvelope[TestEvent]]] = IO.raiseError(IndexConflictException(0L, 1L))
 
     def appendUnchecked(evts: List[PendingEvent[TestEvent]]*): IO[List[EventEnvelope[TestEvent]]] =
       IO.pure(List.empty) // not needed for these tests
+
+    def isCurrent(check: ConsistencyCheck): IO[Boolean] =
+      readFrom(0L, check.filter, None).compile
+        .fold(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+        .map(_ == check)
 
     def currentRevision(eventFilter: EventFilter): IO[Long] =
       readFrom(0L, eventFilter, None).compile.toList
@@ -151,13 +159,17 @@ object InstrumentedEventStoreSuite extends SimpleIOSuite:
     )
 
     def append(
-      eventFilter: EventFilter,
-      expectedIndex: Long,
+      check: ConsistencyCheck,
       evts: List[PendingEvent[TestEvent]]*,
     ): IO[List[EventEnvelope[TestEvent]]] = IO.raiseError(new UnsupportedOperationException("not needed"))
 
     def appendUnchecked(evts: List[PendingEvent[TestEvent]]*): IO[List[EventEnvelope[TestEvent]]] =
       IO.raiseError(new UnsupportedOperationException("not needed"))
+
+    def isCurrent(check: ConsistencyCheck): IO[Boolean] =
+      readFrom(0L, check.filter, None).compile
+        .fold(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+        .map(_ == check)
 
     def currentRevision(eventFilter: EventFilter): IO[Long] = IO.pure(0L)
 
@@ -188,7 +200,12 @@ object InstrumentedEventStoreSuite extends SimpleIOSuite:
   test("failures other than conflicts are counted with their operation and error type") {
     val pending =
       List[PendingEvent[TestEvent]](
-        PendingEvent(TestEvent.Created("x"), Set.empty, EventTypeName.of[TestEvent.Created], isExternal = false),
+        PendingEvent(
+          TestEvent.Created("x"),
+          Set(Tag("test", "x")),
+          EventTypeName.of[TestEvent.Created],
+          isExternal = false,
+        ),
       )
     OtelJavaTestkit.inMemory[IO]().use { testkit =>
       for
@@ -201,9 +218,9 @@ object InstrumentedEventStoreSuite extends SimpleIOSuite:
           ).tupled
         }
         (failing, conflicting) = stores
-        _                     <- failing.append(EventFilter(), 0L, pending).attempt
+        _                     <- failing.append(ConsistencyCheck(Map(Tag("test", "x") -> 0L)), pending).attempt
         _                     <- failing.appendUnchecked(pending).attempt
-        _                     <- conflicting.append(EventFilter(), 0L, pending).attempt
+        _                     <- conflicting.append(ConsistencyCheck(Map(Tag("test", "x") -> 0L)), pending).attempt
         metrics               <- testkit.collectMetrics
         points                 = metrics
                    .filter(_.getName == "persistent4s.eventstore.errors")
@@ -230,10 +247,14 @@ object InstrumentedEventStoreSuite extends SimpleIOSuite:
       inner         = FakeStore(ref)
       instrumented <- InstrumentedEventStore.make[IO, TestEvent](inner)
       _            <- instrumented.append(
-             EventFilter(),
-             0L,
+             ConsistencyCheck(Map(Tag("test", "x") -> 0L)),
              List(
-               PendingEvent(TestEvent.Created("x"), Set.empty, EventTypeName.of[TestEvent.Created], isExternal = false),
+               PendingEvent(
+                 TestEvent.Created("x"),
+                 Set(Tag("test", "x")),
+                 EventTypeName.of[TestEvent.Created],
+                 isExternal = false,
+               ),
              ),
            )
       stored <- ref.get
@@ -246,10 +267,14 @@ object InstrumentedEventStoreSuite extends SimpleIOSuite:
       result       <-
         instrumented
           .append(
-            EventFilter(),
-            0L,
+            ConsistencyCheck(Map(Tag("test", "x") -> 0L)),
             List(
-              PendingEvent(TestEvent.Created("x"), Set.empty, EventTypeName.of[TestEvent.Created], isExternal = false),
+              PendingEvent(
+                TestEvent.Created("x"),
+                Set(Tag("test", "x")),
+                EventTypeName.of[TestEvent.Created],
+                isExternal = false,
+              ),
             ),
           )
           .attempt
@@ -262,10 +287,14 @@ object InstrumentedEventStoreSuite extends SimpleIOSuite:
       inner         = FakeStore(ref)
       instrumented <- InstrumentedEventStore.make[IO, TestEvent](inner)
       _            <- inner.append(
-             EventFilter(),
-             0L,
+             ConsistencyCheck(Map(Tag("test", "x") -> 0L)),
              List(
-               PendingEvent(TestEvent.Created("a"), Set.empty, EventTypeName.of[TestEvent.Created], isExternal = false),
+               PendingEvent(
+                 TestEvent.Created("a"),
+                 Set(Tag("test", "x")),
+                 EventTypeName.of[TestEvent.Created],
+                 isExternal = false,
+               ),
              ),
            )
       events <- instrumented.readFrom(0L, EventFilter()).compile.toList
@@ -279,15 +308,27 @@ object InstrumentedEventStoreSuite extends SimpleIOSuite:
       instrumented <- InstrumentedEventStore.make[IO, TestEvent](inner)
       _            <-
         inner.append(
-          EventFilter(),
-          0L,
-          List(PendingEvent(TestEvent.Created("a"), Set.empty, EventTypeName.of[TestEvent.Created], isExternal = false)),
+          ConsistencyCheck(Map(Tag("test", "x") -> 0L)),
+          List(
+            PendingEvent(
+              TestEvent.Created("a"),
+              Set(Tag("test", "x")),
+              EventTypeName.of[TestEvent.Created],
+              isExternal = false,
+            ),
+          ),
         )
       _ <-
         inner.append(
-          EventFilter(),
-          1L,
-          List(PendingEvent(TestEvent.Created("b"), Set.empty, EventTypeName.of[TestEvent.Created], isExternal = false)),
+          ConsistencyCheck(Map(Tag("test", "x") -> 1L)),
+          List(
+            PendingEvent(
+              TestEvent.Created("b"),
+              Set(Tag("test", "x")),
+              EventTypeName.of[TestEvent.Created],
+              isExternal = false,
+            ),
+          ),
         )
       events <- instrumented.readFrom(1L, EventFilter()).compile.toList
     yield expect(events.size == 1 && events.head.payload == TestEvent.Created("b"))

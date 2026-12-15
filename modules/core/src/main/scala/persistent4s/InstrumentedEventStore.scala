@@ -54,12 +54,14 @@ final class InstrumentedEventStore[F[_]: Async: Tracer, A <: Event] private (
 
   override def currentRevision(eventFilter: EventFilter): F[Long] = inner.currentRevision(eventFilter)
 
+  override def isCurrent(check: ConsistencyCheck): F[Boolean] = inner.isCurrent(check)
+
   override def append(
-    eventFilter: EventFilter,
-    expectedIndex: Long,
+    check: ConsistencyCheck,
     events: List[PendingEvent[A]]*,
   ): F[List[EventEnvelope[A]]] =
     val eventCount = events.flatten.size.toLong
+    val eventFilter = check.filter
     val spanAttrs = spanAttributes(eventFilter)
     val metricAttrs = metricAttributes(eventFilter)
     Tracer[F]
@@ -68,7 +70,7 @@ final class InstrumentedEventStore[F[_]: Async: Tracer, A <: Event] private (
       .addAttribute(Attribute("event.count", eventCount))
       .build
       .surround(
-        Telemetry.timed(appendDuration, metricAttrs*)(inner.append(eventFilter, expectedIndex, events*)).flatMap {
+        Telemetry.timed(appendDuration, metricAttrs*)(inner.append(check, events*)).flatMap {
           case Right(written) =>
             eventsAppended.add(eventCount, metricAttrs*).as(written)
           case Left(e: IndexConflictException) =>
@@ -196,7 +198,7 @@ object InstrumentedEventStore:
   ): F[EventStore[F, A] & EventNotification[F]] =
     make(inner, errorType).map { instrumented =>
       new EventStore[F, A] with EventNotification[F]:
-        export instrumented.{append, appendUnchecked, currentRevision, cursorAt, readForProjection, readFrom}
+        export instrumented.{append, appendUnchecked, currentRevision, isCurrent, cursorAt, readForProjection, readFrom}
         override def storageSchema(event: A): Option[EventStorageSchema] = instrumented.storageSchema(event)
         def notification(projectionName: String): fs2.Stream[F, EventStoreNotification] =
           inner.notification(projectionName)

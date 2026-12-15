@@ -23,14 +23,11 @@ trait TransactionalMessages[F[_], A <: Event]:
 
   /** [[EventStore.append]] plus an atomic message enqueue.
     *
-    * Passing no events enqueues the messages alone: with nothing being written there is no local invariant to protect,
-    * so `eventFilter` and `expectedIndex` are ignored rather than checked, and an implementation must neither raise
-    * [[IndexConflictException]] nor skip the enqueue. [[CommandHandler.runWithMessages]] depends on this — it is how a
-    * rejected command still answers the service that asked.
+    * Passing no events enqueues the messages alone and skips revision validation. A rejected command can still answer
+    * the service that asked, even if a writer updated its history during replay.
     */
   def appendWithMessages(
-    eventFilter: EventFilter,
-    expectedIndex: Long,
+    check: ConsistencyCheck,
     messages: List[OutgoingMessage],
     events: List[PendingEvent[A]]*,
   ): F[List[EventEnvelope[A]]]

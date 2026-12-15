@@ -26,6 +26,7 @@ import skunk.codec.all.*
 import skunk.implicits.*
 import weaver.IOSuite
 
+import persistent4s.ConsistencyCheck
 import persistent4s.circe.CirceEventCodec
 import persistent4s.{Event, EventFilter, EventTypeName, MessageCodec, OutgoingMessage, PendingEvent, Tag}
 import io.circe.Decoder
@@ -172,20 +173,19 @@ object PostgresMessageOutboxSuite extends IOSuite:
     val msg = OutgoingMessage("cmd.topic", Some("s1"), "payload")
     for
       _      <- truncate(pool)
-      _      <- store.appendWithMessages(filter, 0L, List(msg), List(testEvent("e1"))).void
+      _      <- store.appendWithMessages(ConsistencyCheck.empty(filter), List(msg), List(testEvent("e1"))).void
       events <- store.readFrom(0L, filter).compile.toList
       rows   <- messageRows(pool)
     yield expect.all(events.map(_.payload) == List(TestEvent("e1")), rows == List(("cmd.topic", Some("s1"), "payload")))
   }
 
-  test("a rolled-back append (index conflict) enqueues a message - the dual-write guarantee") {
-    case Fixture(store, outbox, pool) =>
-      val msg = OutgoingMessage("cmd.topic", Some("s1"), "payload")
-      for
-        _      <- truncate(pool)
-        _      <- store.append(filter, 0L, List(testEvent("e1"))).void
-        result <- store.appendWithMessages(filter, 0L, List(msg), List(testEvent("e2"))).attempt
-        rows   <- messageRows(pool)
-        events <- eventCount(pool)
-      yield expect.all(result.isLeft, rows.isEmpty, events == 1L)
+  test("an index conflict rolls back both events and messages") { case Fixture(store, outbox, pool) =>
+    val msg = OutgoingMessage("cmd.topic", Some("s1"), "payload")
+    for
+      _      <- truncate(pool)
+      _      <- store.append(ConsistencyCheck.empty(filter), List(testEvent("e1"))).void
+      result <- store.appendWithMessages(ConsistencyCheck.empty(filter), List(msg), List(testEvent("e2"))).attempt
+      rows   <- messageRows(pool)
+      events <- eventCount(pool)
+    yield expect.all(result.isLeft, rows.isEmpty, events == 1L)
   }

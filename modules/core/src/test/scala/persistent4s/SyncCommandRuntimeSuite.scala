@@ -77,8 +77,7 @@ object SyncCommandRuntimeSuite extends SimpleIOSuite:
     Ref.of[IO, Long](0L).map { position =>
       val store = new EventStore[IO, TestEvent]:
         def append(
-          eventFilter: EventFilter,
-          expectedIndex: Long,
+          check: ConsistencyCheck,
           events: List[PendingEvent[TestEvent]]*,
         ): IO[List[EventEnvelope[TestEvent]]] =
           val pending = events.flatten.toList
@@ -102,7 +101,12 @@ object SyncCommandRuntimeSuite extends SimpleIOSuite:
           yield saved
 
         def appendUnchecked(events: List[PendingEvent[TestEvent]]*): IO[List[EventEnvelope[TestEvent]]] =
-          append(EventFilter(), 0L, events*)
+          append(ConsistencyCheck(Map(Tag("test", "sync") -> 0L)), events*)
+
+        def isCurrent(check: ConsistencyCheck): IO[Boolean] =
+          readFrom(0L, check.filter, None).compile
+            .fold(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+            .map(_ == check)
 
         def currentRevision(eventFilter: EventFilter): IO[Long] = IO.pure(0L)
 

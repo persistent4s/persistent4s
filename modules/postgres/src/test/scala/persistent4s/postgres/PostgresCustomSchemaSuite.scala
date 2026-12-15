@@ -31,6 +31,7 @@ import org.typelevel.log4cats.Logger
 
 import persistent4s.circe.CirceEventCodec
 import persistent4s.{
+  ConsistencyCheck,
   Event,
   EventFilter,
   EventTypeName,
@@ -117,8 +118,8 @@ object PostgresCustomSchemaSuite extends IOSuite:
     val filter = EventFilter(Set(EventTypeName.of[Recorded]), Set(tag))
     val message = OutgoingMessage("schema.topic", Some(tag.value), "payload")
     for
-      appended  <- store.appendWithMessages(filter, 0L, List(message), List(pending(tag, "first")))
-      _         <- store.append(filter, appended.last.metadata.globalPosition, List(pending(tag, "second")))
+      appended  <- store.appendWithMessages(ConsistencyCheck.empty(filter), List(message), List(pending(tag, "first")))
+      _         <- store.append(ConsistencyCheck.empty(filter).observe(appended.last.metadata), List(pending(tag, "second")))
       revision  <- store.currentRevision(filter)
       byTag     <- store.currentRevision(EventFilter(tags = Set(tag)))
       read      <- store.readFrom(0L, filter).compile.toList

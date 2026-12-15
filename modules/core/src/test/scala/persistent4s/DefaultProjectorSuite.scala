@@ -76,42 +76,39 @@ object DefaultProjectorSuite extends SimpleIOSuite:
 
     def getAll: IO[Vector[EventEnvelope[A]]] = events.get
 
+    def isCurrent(check: ConsistencyCheck): IO[Boolean] =
+      readFrom(0L, check.filter, None).compile
+        .fold(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata))
+        .map(_ == check)
+
     def currentRevision(eventFilter: EventFilter): IO[Long] =
       events.get.map(_.filter(matches(_, eventFilter)).lastOption.fold(0L)(_.metadata.globalPosition))
 
     def append(
-      eventFilter: EventFilter,
-      expectedIndex: Long,
+      check: ConsistencyCheck,
       evts: List[PendingEvent[A]]*,
     ): IO[List[EventEnvelope[A]]] =
-      events.modify { current =>
-        val relevant = current.filter(matches(_, eventFilter))
-        val actualIdx = relevant.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
-        if actualIdx != expectedIndex then (current, Left(new IndexConflictException(expectedIndex, actualIdx)))
-        else
-          val lastPos = current.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
-          val newEvts = evts.flatten.zipWithIndex.map { case (pending, i) =>
-            EventEnvelope(
-              EventMetadata(
-                lastPos + i.toLong + 1L,
-                pending.id.getOrElse(UUID.randomUUID()),
-                pending.tags,
-                pending.eventType,
-                pending.isExternal,
-                java.time.Instant.now(),
-                pending.headers,
-              ),
-              pending.payload,
-            )
-          }
-          (current ++ newEvts, Right(newEvts))
-      }.flatMap {
-        case Left(e)       => IO.raiseError(e)
-        case Right(result) => queue.offer(EventsAppended).as(result.toList)
-      }
+      IO.raiseError(new UnsupportedOperationException("projection tests only seed unchecked events"))
 
-    def appendUnchecked(events: List[PendingEvent[A]]*): IO[List[EventEnvelope[A]]] =
-      IO.pure(List.empty) // not needed for these tests
+    def appendUnchecked(evts: List[PendingEvent[A]]*): IO[List[EventEnvelope[A]]] =
+      events.modify { current =>
+        val lastPos = current.lastOption.map(_.metadata.globalPosition).getOrElse(0L)
+        val newEvts = evts.flatten.zipWithIndex.map { case (pending, i) =>
+          EventEnvelope(
+            EventMetadata(
+              lastPos + i.toLong + 1L,
+              pending.id.getOrElse(UUID.randomUUID()),
+              pending.tags,
+              pending.eventType,
+              pending.isExternal,
+              java.time.Instant.now(),
+              pending.headers,
+            ),
+            pending.payload,
+          )
+        }
+        (current ++ newEvts, newEvts.toList)
+      }.flatTap(_ => queue.offer(EventsAppended))
 
     def readForProjection(after: ReadCursor, eventFilter: EventFilter, maxEvents: Int): IO[ProjectionRead[A]] =
       ProjectionRead.byPosition(readFrom(after.globalPosition, eventFilter, Some(maxEvents)))
@@ -174,7 +171,7 @@ object DefaultProjectorSuite extends SimpleIOSuite:
   ) extends EventStore[IO, TestEvent]
       with EventNotification[IO]:
 
-    export inner.{append, appendUnchecked, currentRevision, notification, readFrom}
+    export inner.{append, appendUnchecked, currentRevision, isCurrent, notification, readFrom}
 
     def readForProjection(after: ReadCursor, eventFilter: EventFilter, maxEvents: Int): IO[ProjectionRead[TestEvent]] =
       reads.update(_ :+ after) *> inner.readForProjection(after, eventFilter, maxEvents).flatMap { read =>
@@ -201,10 +198,8 @@ object DefaultProjectorSuite extends SimpleIOSuite:
   private def entityTag(id: String): Tag = Tag("entity", id)
 
   private def seed(store: InMemoryStore[TestEvent], events: (Set[Tag], TestEvent)*): IO[Unit] =
-    events.toList.zipWithIndex.traverse_ { case ((tags, event), i) =>
-      store.append(
-        EventFilter(),
-        i.toLong,
+    events.toList.traverse_ { case (tags, event) =>
+      store.appendUnchecked(
         List(PendingEvent(event, tags, EventTypeName.fromInstance(event), false, None, Map.empty)),
       )
     }
@@ -756,9 +751,7 @@ object DefaultProjectorSuite extends SimpleIOSuite:
       projector = DefaultProjector(store, checkpoint)
       ev       <- projector.run(projection).compile.drain.background.use { _ =>
               IO.sleep(50.millis) *>
-                store.append(
-                  EventFilter(),
-                  0L,
+                store.appendUnchecked(
                   List(
                     PendingEvent(TestEvent.Created("1"), Set(entityTag("1")), EventTypeName.fromString("Created"),
                       false, None, Map.empty),
@@ -895,12 +888,9 @@ object DefaultProjectorSuite extends SimpleIOSuite:
   private def appendOne(
     store: InMemoryStore[TestEvent],
     event: TestEvent,
-    expected: Long,
   ): IO[EventEnvelope[TestEvent]] =
     store
-      .append(
-        EventFilter(),
-        expected,
+      .appendUnchecked(
         List(PendingEvent(event, Set.empty, EventTypeName.fromInstance(event), false, None, Map.empty)),
       )
       .map(_.head)
@@ -925,7 +915,7 @@ object DefaultProjectorSuite extends SimpleIOSuite:
                     _      <- store.sendNotification(PauseProjection(projection.name))
                     _      <- waitUntil(checkpoint.load(projection.name).map(_.exists(!_.running)))
                     result <- topic.subscribeAwait(16).use { stream =>
-                                appendOne(store, TestEvent.Created("a"), 0L)
+                                appendOne(store, TestEvent.Created("a"))
                                   .flatMap(event => pausedAnswer(stream, event.metadata.id))
                               }
                   yield result
@@ -966,13 +956,13 @@ object DefaultProjectorSuite extends SimpleIOSuite:
       states     <- Ref.of[IO, Map[String, Int]](Map.empty)
       projection  = trackingProjection(handled, states)
       topic      <- Topic[IO, (UUID, Either[Throwable, Map[String, Option[Int]]])]
-      stored     <- appendOne(store, TestEvent.Created("a"), 0L)
+      stored     <- appendOne(store, TestEvent.Created("a"))
       _          <- checkpoint.save(
              ProjectionCheckpointState(projection.name, ReadCursor.Start, false, Some("boom\n\tat somewhere")),
            )
       answers <- topic.subscribeAwait(16).use { stream =>
                    DefaultProjector(store, checkpoint).run(projection, Some(topic)).compile.drain.background.use { _ =>
-                     IO.sleep(100.millis) *> appendOne(store, TestEvent.Created("b"), 1L).flatMap { added =>
+                     IO.sleep(100.millis) *> appendOne(store, TestEvent.Created("b")).flatMap { added =>
                        stream.take(1).compile.toList.timeout(2.seconds).map(_.map(_._1) -> added)
                      }
                    }
@@ -994,7 +984,7 @@ object DefaultProjectorSuite extends SimpleIOSuite:
                     _     <- store.sendNotification(PauseProjection(projection.name))
                     _     <- waitUntil(checkpoint.load(projection.name).map(_.exists(!_.running)))
                     event <- topic.subscribeAwait(16).use { stream =>
-                               appendOne(store, TestEvent.Created("a"), 0L)
+                               appendOne(store, TestEvent.Created("a"))
                                  .flatTap(event => pausedAnswer(stream, event.metadata.id))
                              }
                     resumed <- topic.subscribeAwait(16).use { stream =>

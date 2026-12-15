@@ -177,12 +177,15 @@ object EventSourcedCommandHandlerSuite extends SimpleIOSuite:
 
     var readCount: Int = 0
 
-    var appended: Option[(EventFilter, Long, List[PendingEvent[TestEvent]])] = None
+    var appended: Option[(ConsistencyCheck, List[PendingEvent[TestEvent]])] = None
 
     private def matches(event: EventEnvelope[TestEvent], filter: EventFilter): Boolean =
       val eventTypeMatches = filter.eventTypes.isEmpty || filter.eventTypes.contains(event.metadata.eventType)
       val tagMatches = filter.tags.isEmpty || event.metadata.tags.exists(filter.tags.contains)
       eventTypeMatches && tagMatches
+
+    def isCurrent(check: ConsistencyCheck): IO[Boolean] =
+      IO.pure(history.foldLeft(ConsistencyCheck.empty(check.filter))((acc, e) => acc.observe(e.metadata)) == check)
 
     def currentRevision(eventFilter: EventFilter): IO[Long] =
       IO.pure(history.filter(matches(_, eventFilter)).lastOption.fold(0L)(_.metadata.globalPosition))
@@ -207,12 +210,11 @@ object EventSourcedCommandHandlerSuite extends SimpleIOSuite:
       readFailure.fold(Stream.emits(history).covary[IO])(Stream.raiseError[IO])
 
     def append(
-      eventFilter: EventFilter,
-      expectedIndex: Long,
+      check: ConsistencyCheck,
       events: List[PendingEvent[TestEvent]]*,
     ): IO[List[EventEnvelope[TestEvent]]] =
       val flattened = events.toList.flatten
-      appended = Some((eventFilter, expectedIndex, flattened))
+      appended = Some((check, flattened))
       IO.pure(flattened.map(envelopeFor))
 
     def appendUnchecked(
@@ -420,6 +422,39 @@ object EventSourcedCommandHandlerSuite extends SimpleIOSuite:
       expect(multiHandler.decide((), command) == List(expectedScopes.map(_.toTag) -> MultiScoped(command.ids)))
   }
 
+  test("every selected tag advances independently, including ignored events and empty histories") {
+    val a = EntityScope("a").toTag
+    val b = EntityScope("b").toTag
+    val c = EntityScope("c").toTag
+    val handlerUnderTest = new EventSourcedCommandHandler[TestCommand, Int, TestEvent, Unit]:
+      protected val behavior = handler(0):
+        scopeMany(EntityScope)(_ => List("a", "b", "c"))
+        on[DerivedEvent].allEvents.evolve((state, event) => state + event.value)
+        emit((state, command) => DerivedEvent(command.id, state))
+    val store = new RecordingStore(
+      List(
+        envelope(4L, DerivedEvent("a", 10), Set(a, b, OwnerScope("elsewhere").toTag)),
+        envelope(8L, Ignored("b"), Set(b)),
+      ),
+    )
+    CommandRuntime.eventStoreOnly(store).execute(handlerUnderTest, TestCommand("a")).map { result =>
+      expect(result.map(_.map(_.payload)) == Right(List(DerivedEvent("a", 10)))) and
+        expect(store.appended.exists(_._1.revisions == Map(a -> 4L, b -> 8L, c -> 0L)))
+    }
+  }
+
+  test("an untagged legacy selection fails before reading the whole store") {
+    val untagged = new EventSourcedCommandHandler[TestCommand, Unit, TestEvent, Unit]:
+      protected val behavior = handler(()):
+        tags(_ => Set.empty)
+        on[DerivedEvent].allEvents.ignore
+        emit(command => DerivedEvent(command.id, 1))
+    val store = new RecordingStore(Nil)
+    CommandRuntime.eventStoreOnly(store).execute(untagged, TestCommand("a")).attempt.map { result =>
+      expect(result.left.exists(_.isInstanceOf[IllegalArgumentException])) and expect(store.readCount == 0)
+    }
+  }
+
   test("run uses the scope filter, last position, stable schema, and returns accepted events") {
     val commandTags = Set(EntityScope("a").toTag)
     val store = new RecordingStore(List(envelope(7L, Created("a", 2), commandTags)))
@@ -435,8 +470,7 @@ object EventSourcedCommandHandlerSuite extends SimpleIOSuite:
         expect(
           store.appended.contains(
             (
-              expectedFilter,
-              7L,
+              ConsistencyCheck(Map(EntityScope("a").toTag -> 7L)),
               List(
                 PendingEvent(expectedEvent, commandTags, incrementedSchema.eventType, isExternal = false),
               ),
@@ -472,8 +506,7 @@ object EventSourcedCommandHandlerSuite extends SimpleIOSuite:
         expect(
           store.appended.contains(
             (
-              expectedFilter,
-              7L,
+              ConsistencyCheck(Map(EntityScope("a").toTag -> 7L)),
               List(PendingEvent(expectedEvent, tags, eventType, isExternal = false)),
             ),
           ),
@@ -658,21 +691,21 @@ object EventSourcedCommandHandlerSuite extends SimpleIOSuite:
   test("snapshot resumes from its offset and saves caught-up state with a stable fingerprint") {
     val tags = Set(EntityScope("a").toTag)
     val fingerprint =
-      "events=14:test.created@1|18:test.incremented@1|15:test.observed@1;scopes=13:test.entity:a"
+      "v2;events=14:test.created@1|18:test.incremented@1|15:test.observed@1;scopes=13:test.entity:a;types="
     val snapshotKey = "13:test.entity:a"
     val snapshots = new RecordingSnapshotStore(
-      Some(StoredCommandSnapshot(5L, 1L, fingerprint, "true:10")),
+      Some(StoredCommandSnapshot(5L, 1L, fingerprint, "true:10", Some(Map("test.entity:a" -> 5L)))),
     )
     val store = new RecordingStore(List(envelope(7L, Incremented("a", 2), tags)))
     val runtime = CommandRuntime(store, Some(snapshots))
 
     subject.run[IO](TestCommand("a"))(using summon[Concurrent[IO]], runtime).map { result =>
       val expectedEvent = Incremented("a", 13)
-      val expectedSnapshot = StoredCommandSnapshot(7L, 2L, fingerprint, "true:12")
+      val expectedSnapshot = StoredCommandSnapshot(7L, 2L, fingerprint, "true:12", Some(Map("test.entity:a" -> 7L)))
 
       expect(result.map(_.map(_.payload)) == Right(List(expectedEvent))) and
         expect(store.readFromPosition.contains(5L)) and
-        expect(store.appended.exists(_._2 == 7L)) and
+        expect(store.appended.exists(_._1.revisions == Map(EntityScope("a").toTag -> 7L))) and
         expect(snapshots.loaded.contains((snapshotId, snapshotKey, 1))) and
         expect(snapshots.saved.contains((snapshotId, snapshotKey, 1, expectedSnapshot)))
     }
@@ -703,6 +736,18 @@ object EventSourcedCommandHandlerSuite extends SimpleIOSuite:
       expect(rejected == Left(TestRejection.Missing))
   }
 
+  test("a snapshot without per-tag revisions is discarded even with a matching fingerprint") {
+    val tags = Set(EntityScope("a").toTag)
+    val fingerprint =
+      "v2;events=14:test.created@1|18:test.incremented@1|15:test.observed@1;scopes=13:test.entity:a;types="
+    val snapshots = new RecordingSnapshotStore(Some(StoredCommandSnapshot(2L, 1L, fingerprint, "true:99")))
+    val store = new RecordingStore(List(envelope(2L, Created("a", 1), tags)))
+    CommandRuntime(store, Some(snapshots)).execute(subject, TestCommand("a")).map { result =>
+      expect(result.map(_.map(_.payload)) == Right(List(Incremented("a", 2)))) and
+        expect(store.readFromPosition.contains(0L)) and expect(snapshots.deleted.nonEmpty)
+    }
+  }
+
   test("snapshot with another filter fingerprint is deleted and ignored") {
     val tags = Set(EntityScope("a").toTag)
     val snapshots = new RecordingSnapshotStore(
@@ -722,9 +767,9 @@ object EventSourcedCommandHandlerSuite extends SimpleIOSuite:
   test("snapshot ahead of the authoritative scope revision is deleted and replayed cold") {
     val tags = Set(EntityScope("a").toTag)
     val fingerprint =
-      "events=14:test.created@1|18:test.incremented@1|15:test.observed@1;scopes=13:test.entity:a"
+      "v2;events=14:test.created@1|18:test.incremented@1|15:test.observed@1;scopes=13:test.entity:a;types="
     val snapshots = new RecordingSnapshotStore(
-      Some(StoredCommandSnapshot(99L, 10L, fingerprint, "true:99")),
+      Some(StoredCommandSnapshot(99L, 10L, fingerprint, "true:99", Some(Map("test.entity:a" -> 99L)))),
     )
     val store = new RecordingStore(List(envelope(2L, Created("a", 4), tags)))
     val runtime = CommandRuntime(store, Some(snapshots))
@@ -733,7 +778,7 @@ object EventSourcedCommandHandlerSuite extends SimpleIOSuite:
       expect(result.map(_.map(_.payload)) == Right(List(Incremented("a", 5)))) and
         expect(store.readFromPosition.contains(0L)) and
         expect(snapshots.deleted.nonEmpty) and
-        expect(store.appended.exists(_._2 == 2L))
+        expect(store.appended.exists(_._1.revisions == Map(EntityScope("a").toTag -> 2L)))
     }
   }
 
