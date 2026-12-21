@@ -66,7 +66,7 @@ val Otel4sV = "1.2.0"
 
 val OtelInstrumentationV = "2.34.0-alpha"
 
-val LogbackV = "1.6.8"
+val LogbackV = "1.6.10"
 
 val TestcontainersV = "1.21.4"
 
